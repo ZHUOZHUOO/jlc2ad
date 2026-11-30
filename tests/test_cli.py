@@ -1,0 +1,383 @@
+"""CLI integration and input/fetch validation without network access."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import ctypes
+from io import BytesIO, StringIO
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+
+from jlc2ad import cli
+from jlc2ad.cli import main
+from jlc2ad.fetch import fetch_part, normalize_part_id, parse_part_list
+from jlc2ad.style import DEFAULT_STYLE_PROFILE, load_style_profile
+from test_fixtures import fixture_data, fixture_part
+
+
+class InputsAndFetch(unittest.TestCase):
+    def test_part_number_boundaries_and_ascii(self):
+        self.assertEqual(normalize_part_id("  c25804\t"), "C25804")
+        self.assertEqual(normalize_part_id("c123456789012"), "C123456789012")
+        for value in ("0", "C0", "C01", "C1234567890123", "C١", "Ｃ25804", "C1 C2", None, 25804):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                normalize_part_id(value)
+
+    def test_both_part_list_formats_comments_and_bom(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            txt, js = root / "items.TXT", root / "items.json"
+            txt.write_text("c14663, C6186；C194919，C3001962 # C99999\n# comment\nC527477\tC54110342\n",
+                           encoding="utf-8-sig")
+            self.assertEqual(
+                parse_part_list(txt),
+                ["C14663", "C6186", "C194919", "C3001962", "C527477", "C54110342"],
+            )
+            for value in (["c14663", "C6186"], {"parts": ["c14663", "C6186"]}):
+                js.write_text(json.dumps(value), encoding="utf-8")
+                self.assertEqual(parse_part_list(js), ["C14663", "C6186"])
+            for value in ({}, {"parts": "C14663"}, ["C14663", 6186], ["C0"]):
+                js.write_text(json.dumps(value), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    parse_part_list(js)
+            with self.assertRaisesRegex(ValueError, "must be"):
+                parse_part_list(root / "items.csv")
+
+    def test_style_defaults_and_validation(self):
+        self.assertEqual(load_style_profile(), DEFAULT_STYLE_PROFILE)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "style.json"
+            path.write_text('{"font_family":"Arial","pin_font_size_pt":9,"blue_text_colors":["#123456"]}',
+                            encoding="utf-8")
+            style = load_style_profile(path)
+            self.assertEqual((style.font_family, style.pin_font_size_pt, style.blue_text_colors),
+                             ("Arial", 9, ("#123456",)))
+            for invalid in ([], {"font_family": " "}, {"pin_font_size_pt": True},
+                            {"pin_font_size_pt": 0}, {"blue_text_replacement": "red"},
+                            {"blue_text_colors": "#123456"}, {"schema": 2},
+                            {"annotation_font_sizes": "replace"}):
+                path.write_text(json.dumps(invalid), encoding="utf-8")
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    load_style_profile(path)
+
+    def test_fetch_validates_component_identity_and_falls_back_for_models(self):
+        fixture = fixture_data("C14663")
+        component = fixture["component"]
+        other = fixture_data("C6186")["component"]
+        urls = []
+        # The HTTP layer validates the STEP envelope. OCP validity is tested separately.
+        step = b"ISO-10303-21;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n"
+
+        def open_mock(request, *, timeout):
+            url = request.full_url
+            urls.append(url)
+            self.assertEqual(timeout, 20)
+            if "api/products" in url:
+                payload = component if "easyeda.com" in url else other
+                return BytesIO(json.dumps({"success": True, "result": payload}).encode())
+            return BytesIO(step if "modules.easyeda.com" in url else b"<html>invalid</html>")
+
+        with patch("jlc2ad.fetch.urlopen", side_effect=open_mock):
+            part = fetch_part("c14663", retries=0)
+        self.assertEqual(part.lcsc, "C14663")
+        self.assertEqual(part.symbol_data, fixture["symbol"])
+        self.assertEqual(part.footprint_data, fixture["footprint"])
+        self.assertEqual(part.parameters, fixture["manifest"]["parameters"])
+        self.assertEqual(part.source_url, "https://easyeda.com/api/products/C14663/components?version=6.4.19.5")
+        self.assertEqual(len(part.models), 1)
+        self.assertEqual((part.models[0].status, part.models[0].step_bytes), ("downloaded", step))
+        self.assertEqual(len(urls), 4)
+        self.assertIn("modules.easyeda.com", part.models[0].source_url)
+        urls.clear()
+        with patch("jlc2ad.fetch.urlopen", side_effect=open_mock):
+            part = fetch_part("C14663", include_3d=False, retries=0)
+        self.assertFalse(part.models)
+        self.assertTrue(all("api/products" in url for url in urls))
+
+    def test_fetch_missing_step_keeps_part_and_error_details(self):
+        component = fixture_data("C14663")["component"]
+
+        def open_mock(request, **_):
+            url = request.full_url
+            if "api/products" in url:
+                return BytesIO(json.dumps({"result": component}).encode())
+            raise HTTPError(url, 404, "missing", None, None)
+
+        with patch("jlc2ad.fetch.urlopen", side_effect=open_mock) as opener:
+            part = fetch_part("C14663", retries=2)
+        self.assertEqual(opener.call_count, 3)
+        self.assertEqual(part.models[0].status, "missing")
+        self.assertIsNone(part.models[0].step_bytes)
+        self.assertIn("404", part.models[0].error)
+        self.assertIn("unavailable", part.warnings[0])
+
+    def test_retry_on_transient_http_failure(self):
+        component = fixture_data("C14663")["component"]
+        failure = OSError("transient connection drop")
+        response = BytesIO(json.dumps({"result": component}).encode())
+        with patch("jlc2ad.fetch.urlopen", side_effect=(failure, response)) as opener:
+            with patch("jlc2ad.fetch.time.sleep") as sleeper:
+                part = fetch_part("C14663", include_3d=False, retries=2)
+        self.assertEqual(opener.call_count, 2)
+        sleeper.assert_called_once_with(0.5)
+        self.assertIn("lceda.cn", part.source_url)
+
+
+class CommandLine(unittest.TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+
+    def _fetch(self, cid, *, include_3d):
+        if cid == "C13":
+            raise RuntimeError("simulated network failure")
+        if cid == "C14":
+            part = fixture_part("C14663", include_3d=include_3d)
+            part.lcsc = cid
+            part.footprint_data["shape"].append("UNSUPPORTED_TEST~0")
+            return part
+        return fixture_part(cid, include_3d=include_3d)
+
+    def _run(self, *args):
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err), patch("jlc2ad.fetch.fetch_part", self._fetch):
+            try:
+                status = main(list(map(str, args)))
+            except SystemExit as exc:
+                status = exc.code
+        return status, out.getvalue(), err.getvalue()
+
+    def test_json_import_inspect_list_and_human_outputs(self):
+        file = self.root / "parts.json"
+        file.write_text('{"parts":["c14663"]}', encoding="utf-8")
+        folder = self.root / "输出"
+        sch, pcb = folder / "jlc2ad.SchLib", folder / "jlc2ad.PcbLib"
+        options = ("--schlib", sch, "--pcblib", pcb)
+        status, out, err = self._run("import", "--list", file, "--out-dir", folder, "--no-3d", "--json")
+        self.assertEqual((status, err), (0, ""), out)
+        self.assertEqual(json.loads(out)["outcomes"][0]["symbol_action"], "added")
+        style_file = self.root / "style.json"
+        style_file.write_text('{"font_family":"Arial","pin_font_size_pt":9}', encoding="utf-8")
+        status, out, err = self._run("inspect", "--parts-file", file, "--style-config", style_file, "--no-3d", "--json")
+        self.assertEqual((status, err), (0, ""), out)
+        self.assertTrue(json.loads(out)[0]["convertible"])
+        status, out, err = self._run("import", "C14663", *options, "--no-3d")
+        self.assertEqual((status, err), (0, ""))
+        self.assertIn("1 skipped", out)
+        status, out, err = self._run("inspect", "C14663", "--json", "--no-3d")
+        self.assertEqual((status, err), (0, ""))
+        self.assertEqual(json.loads(out)[0]["comment"], "100nF")
+        status, out, err = self._run("inspect", "C14663", "--no-3d")
+        self.assertEqual((status, err), (0, ""))
+        self.assertIn("2 pins, 2 pads", out)
+        status, out, err = self._run("list", *options, "--json")
+        self.assertEqual((status, err), (0, ""))
+        self.assertEqual(json.loads(out)["symbol_count"], 1)
+        status, out, err = self._run("list", *options)
+        self.assertEqual((status, err), (0, ""))
+        self.assertIn("CC0603KRX7R9BB104", out)
+
+    def test_partial_failures_preserve_good_parts_and_set_status_one(self):
+        status, out, err = self._run("import", "C13", "C14", "C14663", "--out-dir", self.root, "--json", "--no-3d")
+        self.assertEqual((status, err), (1, ""))
+        results = json.loads(out)
+        self.assertEqual(results["failed_count"], 2)
+        self.assertEqual(results["succeeded_count"], 1)
+        self.assertIn("simulated network failure", results["outcomes"][0]["error"])
+        self.assertTrue(results["outcomes"][1]["blockers"])
+        self.assertEqual({file.name for file in self.root.iterdir()}, {"jlc2ad.SchLib", "jlc2ad.PcbLib"})
+        self.assertEqual(self._run("inspect", "C13", "--json")[0], 1)
+        self.assertEqual(self._run("import", "C30170178", "--out-dir", self.root, "--require-3d")[0], 1)
+
+    def test_invalid_arguments_and_fatal_errors_exit_two(self):
+        sch = self.root / "does-not-exist.SchLib"
+        invalid = (
+            ("import", "C0", "--out-dir", self.root),
+            ("import", "C14663"),
+            ("import", "C14663", "--out-dir", self.root, "--schlib", sch),
+            ("import", "C14663", "--schlib", sch, "--per-part"),
+            ("import", "C14663", "--schlib", sch, "--on-conflict", "unknown"),
+            ("inspect",),
+            ("list",),
+            ("list", "--schlib", sch),
+        )
+        for args in invalid:
+            with self.subTest(args=args):
+                status, out, err = self._run(*args)
+                self.assertEqual(status, 2)
+                self.assertEqual(out, "")
+                self.assertTrue(err)
+
+    def test_root_help_and_version(self):
+        status, out, err = self._run("--help")
+        self.assertEqual((status, err), (0, ""))
+        for command in ("search", "import", "inspect", "list"):
+            self.assertIn(command, out)
+        self.assertEqual(self._run("--version"), (0, "jlc2ad 1.1.0\n", ""))
+
+    def test_search_command_human_json_and_errors(self):
+        from jlc2ad.models import SearchItem, SearchResult
+
+        fake = SearchResult(
+            query="BMI088",
+            page=1,
+            page_size=20,
+            total_count=1,
+            source_host="pro.lceda.cn",
+            items=[
+                SearchItem(
+                    lcsc="C194919",
+                    manufacturer_part="BMI088",
+                    title="BMI088",
+                    manufacturer="Bosch",
+                    footprint="LGA-16(3x4.5)",
+                    part_class="Extended Part",
+                    has_3d=True,
+                )
+            ],
+        )
+        with patch("jlc2ad.search.search_parts", return_value=fake) as mocked:
+            status, out, err = self._run("search", "BMI088", "--limit", "5", "--json")
+            self.assertEqual((status, err), (0, ""))
+            payload = json.loads(out)
+            self.assertEqual(payload["items"][0]["lcsc"], "C194919")
+            mocked.assert_called_once_with("BMI088", page=1, page_size=5)
+
+            status, out, err = self._run("search", "0603", "100nF")
+            self.assertEqual((status, err), (0, ""))
+            self.assertIn("C194919", out)
+            self.assertIn("BMI088", out)
+
+        status, out, err = self._run("search")
+        self.assertEqual(status, 2)
+        self.assertEqual(out, "")
+        self.assertTrue(err)
+
+    def test_explicit_empty_args_print_help_without_launching_gui(self):
+        out, err = StringIO(), StringIO()
+        with (
+            redirect_stdout(out),
+            redirect_stderr(err),
+            patch.object(sys, "argv", ["jlc2ad.exe"]),
+            patch.object(cli, "_is_standalone_windows_console", return_value=True) as standalone,
+            patch.object(cli, "_launch_gui") as launch_gui,
+        ):
+            self.assertEqual(main([]), 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("usage: jlc2ad", err.getvalue())
+        self.assertEqual(
+            err.getvalue().splitlines()[-1],
+            "Tip: run jlc2ad-gui.exe for desktop UI, or pass search / import / inspect / list.",
+        )
+        standalone.assert_not_called()
+        launch_gui.assert_not_called()
+
+    def test_no_process_args_in_standalone_console_launch_gui(self):
+        with (
+            patch.object(sys, "argv", ["jlc2ad.exe"]),
+            patch.object(cli, "_is_standalone_windows_console", return_value=True) as standalone,
+            patch.object(cli, "_launch_gui", return_value=0) as launch_gui,
+        ):
+            self.assertEqual(main(), 0)
+        standalone.assert_called_once_with()
+        launch_gui.assert_called_once_with()
+
+    def test_frozen_gui_launcher_starts_detached_sibling(self):
+        cli_exe = self.root / "jlc2ad.exe"
+        gui_exe = cli_exe.with_name("jlc2ad-gui.exe")
+        gui_exe.touch()
+        with (
+            patch.object(sys, "frozen", True, create=True),
+            patch.object(sys, "executable", str(cli_exe)),
+            patch.object(subprocess, "DETACHED_PROCESS", 0x00000008, create=True),
+            patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200, create=True),
+            patch.object(subprocess, "Popen") as popen,
+        ):
+            self.assertEqual(cli._launch_gui(), 0)
+            popen.assert_called_once_with(
+                [str(gui_exe)],
+                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+                close_fds=True,
+            )
+
+    def test_standalone_windows_console_requires_ttys_and_one_process(self):
+        for stdin_tty, stdout_tty, count, expected in (
+            (False, True, 1, False),
+            (True, False, 1, False),
+            (True, True, 2, False),
+            (True, True, 1, True),
+        ):
+            with self.subTest(stdin_tty=stdin_tty, stdout_tty=stdout_tty, count=count):
+                get_processes = Mock(return_value=count)
+                windll = SimpleNamespace(kernel32=SimpleNamespace(GetConsoleProcessList=get_processes))
+                with (
+                    patch.object(cli, "os", SimpleNamespace(name="nt")),
+                    patch.object(sys, "stdin", SimpleNamespace(isatty=lambda: stdin_tty)),
+                    patch.object(sys, "stdout", SimpleNamespace(isatty=lambda: stdout_tty)),
+                    patch.object(ctypes, "windll", windll, create=True),
+                ):
+                    standalone = cli._is_standalone_windows_console()
+                self.assertIs(standalone, expected)
+                if stdin_tty and stdout_tty:
+                    get_processes.assert_called_once()
+                    buffer, size = get_processes.call_args.args
+                    self.assertIsInstance(buffer, ctypes.c_uint32 * 4)
+                    self.assertEqual(size, 4)
+                else:
+                    get_processes.assert_not_called()
+
+    def test_gui_self_test(self):
+        process = subprocess.run([sys.executable, "-m", "jlc2ad.gui", "--self-test"],
+                                 cwd=Path(__file__).resolve().parents[1], capture_output=True,
+                                 text=True, encoding="utf-8", errors="replace", timeout=30)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+
+    def test_gui_bridge_import_and_list_invoke_library_api(self):
+        import time
+        from jlc2ad.gui import WorkbenchApi
+
+        bridge = WorkbenchApi()
+        parsed = bridge.parse_parts("C14663，C6186 # 批量")
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["data"], ["C14663", "C6186"])
+
+        sch = self.root / "GuiTarget.SchLib"
+        pcb = self.root / "GuiTarget.PcbLib"
+        with patch("jlc2ad.fetch.fetch_part", self._fetch):
+            started = bridge.start_import({
+                "part_ids": parsed["data"],
+                "mode": "library",
+                "schlib_path": str(sch),
+                "pcblib_path": str(pcb),
+                "embed_3d": False,
+            })
+            self.assertTrue(started["ok"], started)
+            job_id = started["data"]["job_id"]
+            deadline = time.monotonic() + 10.0
+            final = None
+            while time.monotonic() < deadline:
+                snap = bridge.get_job_status(job_id, 0)
+                self.assertTrue(snap["ok"])
+                if snap["data"]["status"] != "running":
+                    final = snap["data"]
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(final)
+            self.assertEqual(final["status"], "done", final)
+            self.assertEqual(final["result"]["succeeded_count"], 2)
+            self.assertTrue(sch.is_file() and pcb.is_file())
+
+            listed = bridge.list_targets({
+                "mode": "library",
+                "schlib_path": str(sch),
+                "pcblib_path": str(pcb),
+            })
+            self.assertTrue(listed["ok"], listed)
+            self.assertEqual(listed["data"][0]["symbol_count"], 2)
+            self.assertEqual(listed["data"][0]["footprint_count"], 2)

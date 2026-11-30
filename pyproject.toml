@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jlc2ad"
+version = "1.1.0"
+description = "Convert LCSC parts to native Altium Designer libraries"
+readme = "README.md"
+requires-python = ">=3.12"
+license-files = ["THIRD_PARTY.md", "LICENSES/altium-monkey-LICENSE.txt"]
+dependencies = [
+    "altium-monkey==2026.9.15",
+    "cadquery-ocp-novtk==7.9.3.1.1",
+    "pywebview==6.2.1",
+]
+
+[project.optional-dependencies]
+exe = ["PyInstaller==6.22.3"]
+
+[project.scripts]
+jlc2ad = "jlc2ad.cli:main"
+
+[project.gui-scripts]
+jlc2ad-gui = "jlc2ad.gui:main"
+
+[tool.setuptools]
+packages = ["jlc2ad"]
+
+[tool.setuptools.package-data]
+jlc2ad = ["web/*"]

@@ -1,0 +1,4 @@
+# Runtime dependencies for Python 3.12. PyInstaller is available via the exe extra.
+altium-monkey==2026.9.15
+cadquery-ocp-novtk==7.9.3.1.1
+pywebview==6.2.1

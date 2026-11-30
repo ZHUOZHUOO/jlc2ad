@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>jlc2ad · 立创器件搜索与 Altium 入库工作台</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Command Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
+          <rect x="2" y="2" width="24" height="24" rx="6" fill="currentColor" opacity="0.14"/>
+          <rect x="7" y="7" width="14" height="14" rx="2.5" stroke="currentColor" stroke-width="1.8" fill="none"/>
+          <path d="M10 3v4M18 3v4M10 21v4M18 21v4M3 10h4M3 18h4M21 10h4M21 18h4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          <circle cx="11.5" cy="11.5" r="1.5" fill="currentColor"/>
+        </svg>
+        <span class="brand-title">jlc2ad</span>
+        <span id="app-version" class="version-pill">v1.1.0</span>
+      </div>
+
+      <form id="search-form" class="search-bar" autocomplete="off">
+        <svg class="search-icon" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
+          <circle cx="9" cy="9" r="6" stroke="currentColor" stroke-width="1.8" fill="none"/>
+          <path d="M13.5 13.5L17.5 17.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+        <input
+          id="search-input"
+          type="text"
+          placeholder="联网搜索立创器件：型号 / C编号 / 封装 / 中文关键词（如 BMI088、C55223571、0603 100nF）..."
+          spellcheck="false"
+        >
+        <button id="search-clear" type="button" class="icon-btn subtle" title="清空搜索">×</button>
+        <button id="search-submit" type="submit" class="btn btn-primary btn-sm">搜索</button>
+      </form>
+
+      <div class="topbar-actions">
+        <button id="top-queue-btn" type="button" class="btn btn-ghost btn-sm">
+          <span>待入库队列</span>
+          <span id="top-queue-count" class="count-pill">0</span>
+        </button>
+        <button id="theme-toggle" type="button" class="btn btn-ghost btn-sm" title="切换深色/浅色主题">☾ 深色</button>
+      </div>
+    </header>
+
+    <!-- Main Three-Pane Workspace -->
+    <main class="workspace">
+      <!-- Left Pane: Search Results & Import Queue -->
+      <aside class="pane pane-left">
+        <div class="segmented" role="tablist">
+          <button class="seg-btn active" data-left-tab="search" role="tab">联网搜索</button>
+          <button class="seg-btn" data-left-tab="queue" role="tab">
+            入库队列 <span id="tab-queue-count" class="mini-badge">0</span>
+          </button>
+        </div>
+
+        <!-- Search Tab -->
+        <section id="left-search" class="left-panel active">
+          <div id="search-meta" class="meta-strip">
+            <span id="search-meta-text">输入关键词开始联网搜索立创商城器件</span>
+            <span id="search-host" class="mono muted"></span>
+          </div>
+
+          <div id="search-results" class="card-list">
+            <div class="empty-state">
+              <div class="empty-title">联网检索立创官方库</div>
+              <div class="empty-desc">点击任意结果即可在线查看真实 Altium 原理图、分层 PCB 封装与 3D 模型，并一键加入入库队列。</div>
+              <div class="quick-chips">
+                <button type="button" class="chip" data-quick-query="C55223571">C55223571</button>
+                <button type="button" class="chip" data-quick-query="BMI088">BMI088</button>
+                <button type="button" class="chip" data-quick-query="STM32F103C8T6">STM32F103C8T6</button>
+                <button type="button" class="chip" data-quick-query="0603 100nF">0603 100nF</button>
+                <button type="button" class="chip" data-quick-query="AMS1117">AMS1117</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="search-pagination" class="pagination hidden">
+            <button id="page-prev" type="button" class="btn btn-ghost btn-xs">上一页</button>
+            <span id="page-info" class="mono muted">第 1 页</span>
+            <button id="page-next" type="button" class="btn btn-ghost btn-xs">下一页</button>
+          </div>
+        </section>
+
+        <!-- Queue Tab -->
+        <section id="left-queue" class="left-panel">
+          <div class="batch-box">
+            <textarea
+              id="batch-input"
+              rows="3"
+              placeholder="批量粘贴 C 编号（支持空格、中英文逗号/分号、换行，# 为注释）&#10;例如：C14663, C527477, C55223571"
+              spellcheck="false"
+            ></textarea>
+            <div class="batch-actions">
+              <button id="batch-add-btn" type="button" class="btn btn-secondary btn-xs">添加到队列</button>
+              <button id="batch-file-btn" type="button" class="btn btn-ghost btn-xs">导入 .txt / .json</button>
+              <button id="queue-clear-btn" type="button" class="btn btn-ghost btn-xs danger-text">清空</button>
+            </div>
+          </div>
+
+          <div id="queue-list" class="card-list">
+            <div class="empty-state compact">
+              <div class="empty-title">队列为空</div>
+              <div class="empty-desc">可在左侧搜索结果点击「+ 加入」，或直接在上方批量粘贴 C 编号。</div>
+            </div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Center Pane: Live Schematic / Footprint / 3D Preview -->
+      <section class="pane pane-center">
+        <div class="preview-header">
+          <div class="preview-identity">
+            <div class="identity-row">
+              <span id="pv-lcsc" class="cid-pill">未选择器件</span>
+              <span id="pv-mpn" class="mpn-title">点击左侧器件或输入 C 编号查看在线预览</span>
+              <span id="pv-status-badge" class="status-badge hidden"></span>
+            </div>
+            <div id="pv-submeta" class="submeta-row">
+              <span id="pv-footprint" class="mono muted"></span>
+              <span id="pv-counts" class="muted"></span>
+              <span id="pv-mfg" class="muted"></span>
+            </div>
+          </div>
+          <div class="preview-header-actions">
+            <button id="pv-datasheet-btn" type="button" class="btn btn-ghost btn-xs hidden">数据手册 ↗</button>
+            <button id="pv-queue-toggle" type="button" class="btn btn-secondary btn-xs hidden">+ 加入队列</button>
+            <button id="pv-refresh-btn" type="button" class="btn btn-ghost btn-xs hidden" title="强制重新拉取预览">↻ 刷新</button>
+          </div>
+        </div>
+
+        <div class="viewport-toolbar">
+          <div class="view-tabs" role="tablist">
+            <button class="view-tab active" data-view-tab="schematic" role="tab">原理图 (Schematic)</button>
+            <button class="view-tab" data-view-tab="footprint" role="tab">PCB 封装 (Footprint)</button>
+            <button class="view-tab" data-view-tab="model3d" role="tab">
+              3D 模型 <span id="pv-3d-tag" class="mini-badge hidden">3D</span>
+            </button>
+          </div>
+
+          <div id="controls-2d" class="stage-controls">
+            <button id="zoom-out-btn" type="button" class="btn btn-ghost btn-xs" title="缩小">−</button>
+            <span id="zoom-readout" class="mono zoom-label">100%</span>
+            <button id="zoom-in-btn" type="button" class="btn btn-ghost btn-xs" title="放大">+</button>
+            <button id="zoom-fit-btn" type="button" class="btn btn-ghost btn-xs">适应窗口</button>
+            <button id="grid-toggle-btn" type="button" class="btn btn-ghost btn-xs active-toggle">网格</button>
+          </div>
+
+          <div id="controls-3d" class="stage-controls hidden">
+            <button type="button" class="btn btn-ghost btn-xs" data-3d-preset="iso">等轴测</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-3d-preset="top">顶视</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-3d-preset="front">正视</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-3d-preset="side">侧视</button>
+            <button id="pads-3d-toggle" type="button" class="btn btn-ghost btn-xs active-toggle">焊盘叠加</button>
+          </div>
+        </div>
+
+        <!-- Footprint Layer Pills -->
+        <div id="layer-bar" class="layer-bar hidden">
+          <span class="layer-bar-label">图层</span>
+          <div id="layer-pills" class="layer-pills"></div>
+          <div class="layer-bar-actions">
+            <button id="layers-all-btn" type="button" class="btn btn-ghost btn-xs">全选</button>
+            <button id="layers-common-btn" type="button" class="btn btn-ghost btn-xs">常用</button>
+          </div>
+        </div>
+
+        <!-- Interactive Stage -->
+        <div id="viewport-stage" class="viewport-stage stage-grid">
+          <div id="stage-empty" class="stage-placeholder">
+            <div class="placeholder-icon">⬡</div>
+            <div class="placeholder-title">所见即所得 · 在线 CAD 预览</div>
+            <div class="placeholder-desc">
+              支持原生 Altium 原理图矢量缩放、PCB 封装按层开关、以及 OpenCASCADE 3D 模型鼠标拖拽旋转。
+            </div>
+          </div>
+
+          <div id="stage-loading" class="stage-overlay hidden">
+            <div class="spinner"></div>
+            <div id="loading-text" class="loading-text">正在拉取立创数据并生成预览...</div>
+          </div>
+
+          <div id="stage-svg-layer" class="svg-stage hidden">
+            <div id="svg-transform" class="svg-transform"></div>
+          </div>
+
+          <div id="stage-3d-layer" class="canvas3d-stage hidden">
+            <canvas id="canvas-3d"></canvas>
+            <div id="hud-3d" class="hud-3d mono"></div>
+            <div class="hud-hint">左键拖拽旋转 · 滚轮缩放 · 双击复位</div>
+          </div>
+        </div>
+
+        <!-- Inline Blocker / Warning Strip -->
+        <div id="pv-diagnostics" class="diagnostics-bar hidden">
+          <div class="diag-summary">
+            <span id="diag-title"></span>
+            <button id="diag-toggle" type="button" class="btn btn-ghost btn-xs">展开详情</button>
+          </div>
+          <ul id="diag-list" class="diag-list hidden"></ul>
+        </div>
+      </section>
+
+      <!-- Right Pane: Target Library & Export Console -->
+      <aside class="pane pane-right">
+        <div class="panel-scroll">
+          <div class="section-block">
+            <div class="section-title">输出模式与目标</div>
+            <div class="segmented" role="tablist">
+              <button class="seg-btn active" data-target-mode="library">导入指定库</button>
+              <button class="seg-btn" data-target-mode="directory">导出到目录</button>
+            </div>
+
+            <div id="target-library-fields" class="field-group">
+              <label class="field-label" for="path-schlib">原理图库 (.SchLib)</label>
+              <div class="input-row">
+                <input id="path-schlib" type="text" placeholder="选择已有或输入新路径..." spellcheck="false">
+                <button type="button" class="btn btn-ghost btn-xs" data-pick="schlib" data-new="false">打开</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-pick="schlib" data-new="true">新建</button>
+              </div>
+
+              <label class="field-label" for="path-pcblib">封装库 (.PcbLib)</label>
+              <div class="input-row">
+                <input id="path-pcblib" type="text" placeholder="选择已有或输入新路径..." spellcheck="false">
+                <button type="button" class="btn btn-ghost btn-xs" data-pick="pcblib" data-new="false">打开</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-pick="pcblib" data-new="true">新建</button>
+              </div>
+            </div>
+
+            <div id="target-directory-fields" class="field-group hidden">
+              <label class="field-label" for="path-outdir">库输出目录 (--out-dir)</label>
+              <div class="input-row">
+                <input id="path-outdir" type="text" placeholder="选择导出文件夹..." spellcheck="false">
+                <button type="button" class="btn btn-ghost btn-xs" data-pick="directory" data-target="path-outdir">浏览</button>
+              </div>
+              <label class="check-row">
+                <input id="opt-per-part" type="checkbox">
+                <span>每个器件单独生成一对库 (--per-part)</span>
+              </label>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="path-stepdir">独立 STEP 导出目录（可选）</label>
+              <div class="input-row">
+                <input id="path-stepdir" type="text" placeholder="留空则不额外另存 .step" spellcheck="false">
+                <button type="button" class="btn btn-ghost btn-xs" data-pick="directory" data-target="path-stepdir">浏览</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-title">转换与冲突选项</div>
+
+            <div class="field-group">
+              <label class="field-label" for="opt-conflict">重名冲突策略</label>
+              <select id="opt-conflict">
+                <option value="skip">跳过符号 / 复用封装 (skip)</option>
+                <option value="overwrite">覆盖替换已有项 (overwrite)</option>
+                <option value="error">报错拦截冲突项 (error)</option>
+              </select>
+            </div>
+
+            <div class="checks-stack">
+              <label class="check-row">
+                <input id="opt-embed-3d" type="checkbox" checked>
+                <span>嵌入 3D 模型到 Mechanical 1</span>
+              </label>
+              <label class="check-row">
+                <input id="opt-require-3d" type="checkbox">
+                <span>缺失 3D 模型时标记为失败</span>
+              </label>
+              <label class="check-row">
+                <input id="opt-backup" type="checkbox">
+                <span>修改已有库前生成 .bak 备份</span>
+              </label>
+              <label class="check-row">
+                <input id="opt-restyle" type="checkbox" checked>
+                <span>规范样式（Times New Roman 10pt / 蓝转深红）</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="action-footer">
+          <div id="job-progress-wrap" class="progress-wrap hidden">
+            <div class="progress-bar"><div id="job-progress-fill" class="progress-fill"></div></div>
+            <span id="job-progress-text" class="mono muted">0 / 0</span>
+          </div>
+          <button id="run-import-btn" type="button" class="btn btn-primary btn-block">
+            ▶ 开始导入 / 导出 (<span id="btn-queue-count">0</span> 颗)
+          </button>
+          <div class="secondary-actions">
+            <button id="run-inspect-btn" type="button" class="btn btn-secondary btn-sm">预检队列</button>
+            <button id="run-list-btn" type="button" class="btn btn-secondary btn-sm">查看目标库</button>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Bottom Collapsible Drawer: Execution Log & Library Inventory -->
+    <footer id="bottom-drawer" class="drawer collapsed">
+      <div class="drawer-header">
+        <div class="drawer-tabs">
+          <button class="drawer-tab active" data-drawer-tab="logs">执行日志</button>
+          <button class="drawer-tab" data-drawer-tab="inventory">
+            目标库清单 <span id="inv-badge" class="mini-badge hidden">0</span>
+          </button>
+          <span id="status-line" class="status-line">就绪</span>
+        </div>
+        <div class="drawer-actions">
+          <button id="clear-logs-btn" type="button" class="btn btn-ghost btn-xs">清空日志</button>
+          <button id="drawer-toggle-btn" type="button" class="btn btn-ghost btn-xs">▴ 展开</button>
+        </div>
+      </div>
+
+      <div class="drawer-body">
+        <div id="drawer-logs" class="drawer-panel active">
+          <div id="log-output" class="log-output mono"></div>
+        </div>
+        <div id="drawer-inventory" class="drawer-panel">
+          <div id="inventory-output" class="inventory-output">
+            <div class="muted">点击右侧「查看目标库」即可只读浏览目标 .SchLib / .PcbLib 中已有的符号、封装与嵌入 3D 统计。</div>
+          </div>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
