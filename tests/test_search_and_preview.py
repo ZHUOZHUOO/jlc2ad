@@ -385,6 +385,121 @@ class PreviewChecks(unittest.TestCase):
         )
         self.assertEqual(mfg_param.text, "")
 
+    def test_dual_host_racing_returns_fast_host_immediately(self):
+        import time
+        from jlc2ad.fetch import _download_fastest
+
+        step = b"ISO-10303-21;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n"
+
+        def fake_open(req, *, timeout):
+            if "modules.lceda.cn" in req.full_url:
+                time.sleep(1.2)
+                return BytesIO(step)
+            return BytesIO(step)
+
+        t0 = time.perf_counter()
+        with patch("jlc2ad.fetch.urlopen", side_effect=fake_open):
+            payload, winner = _download_fastest(
+                [
+                    "https://modules.lceda.cn/qAxj6KHrDKw4blvCG8QJPs7Y/11111111111111111111111111111111",
+                    "https://modules.easyeda.com/qAxj6KHrDKw4blvCG8QJPs7Y/11111111111111111111111111111111",
+                ],
+                timeout=5,
+                retries=0,
+                decode=lambda d: d,
+            )
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(payload, step)
+        self.assertIn("modules.easyeda.com", winner)
+        self.assertLess(elapsed, 0.6)
+
+    def test_step_placement_only_matches_full_placement_and_silkscreen_overlay_present(self):
+        from jlc2ad.geometry import (
+            bounds,
+            placed_mesh,
+            placement_from_display_anchor,
+            step_geometry_from_bytes,
+        )
+
+        with TemporaryDirectory() as tmp:
+            step = make_step_box(Path(tmp), origin=(1.5, -2.5, -1.0))
+            full = step_geometry_from_bytes(step, Path(tmp))
+            fast = step_geometry_from_bytes(step, Path(tmp), placement_only=True)
+            p_full = placement_from_display_anchor(full, [0, 0, 90], [3.0, -4.0], -0.5)
+            p_fast = placement_from_display_anchor(fast, [0, 0, 90], [3.0, -4.0], -0.5)
+            for got, want in zip(
+                bounds(placed_mesh(fast, p_fast)),
+                bounds(placed_mesh(full, p_full)),
+            ):
+                self.assertAlmostEqual(got, want, places=5)
+
+            part = fixture_part("C79313", step_bytes=step)
+            pv = preview_part("C79313", include_3d=True, fetcher=lambda cid, *, include_3d=True: part)
+            self.assertIsNotNone(pv.model_3d)
+            self.assertTrue(pv.model_3d.pad_outlines_mm)
+            self.assertTrue(pv.model_3d.silkscreen_lines_mm)
+            self.assertEqual(len(pv.model_3d.silkscreen_lines_mm) % 4, 0)
+
+            # Verify off-center silkscreen arcs use arc.center_x/center_y rather than (0, 0)
+            import altium_monkey as a
+            from jlc2ad.geometry import silkscreen_segments_mm
+
+            lib = a.AltiumPcbLib()
+            fp = lib.add_footprint("arc_center_check")
+            fp.add_arc(
+                center_mils=(-100.0, -120.0),
+                radius_mils=10.0,
+                start_angle_degrees=0.0,
+                end_angle_degrees=360.0,
+                width_mils=5.0,
+                layer=a.PcbLayer.TOP_OVERLAY,
+            )
+            p_path = Path(tmp) / "arc_center.PcbLib"
+            lib.save(p_path)
+            reloaded_fp = a.AltiumPcbLib.from_file(p_path).footprints[0]
+            segs = silkscreen_segments_mm(reloaded_fp)
+            self.assertTrue(segs)
+            xs = segs[0::2]
+            ys = segs[1::2]
+            self.assertAlmostEqual((min(xs) + max(xs)) / 2.0, -2.54, places=3)
+            self.assertAlmostEqual((min(ys) + max(ys)) / 2.0, -3.048, places=3)
+
+        html = (Path(__file__).resolve().parent.parent / "jlc2ad" / "web" / "index.html").read_text("utf-8")
+        self.assertIn("封装叠加", html)
+        self.assertNotIn("焊盘叠加", html)
+
+    def test_queue_step_prefetch_deduplicates_with_import_fetch(self):
+        import time
+
+        bridge = WorkbenchApi()
+        step_calls = []
+        with TemporaryDirectory() as tmp:
+            step = make_step_box(Path(tmp))
+            part_2d = fixture_part("C55223571", include_3d=False)
+
+            def fake_fetch_part(cid, *, include_3d=False):
+                if include_3d:
+                    step_calls.append(("full", cid))
+                    time.sleep(0.05)
+                    return fixture_part(cid, step_bytes=step)
+                return part_2d
+
+            def fake_fetch_step(part):
+                step_calls.append(("step", part.lcsc))
+                time.sleep(0.05)
+                return fixture_part(part.lcsc, step_bytes=step).models, []
+
+            with (
+                patch("jlc2ad.fetch.fetch_part", side_effect=fake_fetch_part),
+                patch("jlc2ad.fetch.fetch_part_models", side_effect=fake_fetch_step),
+            ):
+                res = bridge.preload_queue_parts(["C55223571"], embed_3d=True)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["data"], 1)
+                fetched = bridge._get_or_fetch_part("C55223571", include_3d=True)
+                self.assertTrue(fetched.models and fetched.models[0].step_bytes == step)
+        self.assertEqual(len(step_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

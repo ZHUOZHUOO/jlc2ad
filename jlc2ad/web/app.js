@@ -117,6 +117,14 @@
     updatePreviewQueueButton();
   }
 
+  function triggerQueuePrefetch(cids) {
+    const bridge = api();
+    const embed3d = $("opt-embed-3d") ? $("opt-embed-3d").checked : true;
+    if (bridge && bridge.preload_queue_parts && embed3d && cids && cids.length) {
+      bridge.preload_queue_parts(cids, true).catch(() => {});
+    }
+  }
+
   function toggleQueue(cid) {
     const idx = state.queue.indexOf(cid);
     if (idx >= 0) {
@@ -125,20 +133,24 @@
     } else {
       state.queue.push(cid);
       appendLog(`已加入入库队列：${cid}`, "info");
+      triggerQueuePrefetch([cid]);
     }
     syncQueueBadges();
   }
 
   function addManyToQueue(cids) {
-    let added = 0;
+    const newlyAdded = [];
     for (const cid of cids) {
       if (!state.queue.includes(cid)) {
         state.queue.push(cid);
-        added += 1;
+        newlyAdded.push(cid);
       }
     }
     syncQueueBadges();
-    return added;
+    if (newlyAdded.length) {
+      triggerQueuePrefetch(newlyAdded);
+    }
+    return newlyAdded.length;
   }
 
   /* ================= Search ================= */
@@ -722,6 +734,7 @@
     let meshBuf = null, normBuf = null, colorBuf = null, triVertCount = 0;
     let gridBuf = null, gridVertCount = 0;
     let padBuf = null, padVertCount = 0;
+    let silkBuf = null, silkVertCount = 0;
     let model = null;
     let center = [0, 0, 0];
     let radius = 5;
@@ -944,6 +957,20 @@
       if (!padBuf) padBuf = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, padBuf);
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pLines), gl.STATIC_DRAW);
+
+      // Silkscreen (Top/Bottom Overlay) lines at Z=0
+      const rawSilk = data.silkscreen_lines_mm || [];
+      const sLines = [];
+      for (let i = 0; i + 3 < rawSilk.length; i += 4) {
+        sLines.push(
+          rawSilk[i] - center[0], rawSilk[i + 1] - center[1], z0 + 0.018,
+          rawSilk[i + 2] - center[0], rawSilk[i + 3] - center[1], z0 + 0.018,
+        );
+      }
+      silkVertCount = sLines.length / 3;
+      if (!silkBuf) silkBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, silkBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(sLines), gl.STATIC_DRAW);
     }
 
     function resize() {
@@ -1036,16 +1063,24 @@
         gl.disableVertexAttribArray(aNorm);
       }
 
-      // 3) Copper Pad Outlines (always visible overlay)
-      if (state.pads3dOn && padVertCount > 0) {
+      // 3) Footprint Overlay: Copper Pad Outlines + Silkscreen (always visible overlay)
+      if (state.pads3dOn && (padVertCount > 0 || silkVertCount > 0)) {
         gl.disable(gl.DEPTH_TEST);
         gl.useProgram(progLine);
         gl.uniformMatrix4fv(uLineMvp, false, mvp);
         gl.enableVertexAttribArray(aLinePos);
-        gl.bindBuffer(gl.ARRAY_BUFFER, padBuf);
-        gl.vertexAttribPointer(aLinePos, 3, gl.FLOAT, false, 0, 0);
-        gl.uniform4f(uLineCol, 0.98, 0.68, 0.2, 0.92);
-        gl.drawArrays(gl.LINES, 0, padVertCount);
+        if (padVertCount > 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, padBuf);
+          gl.vertexAttribPointer(aLinePos, 3, gl.FLOAT, false, 0, 0);
+          gl.uniform4f(uLineCol, 0.98, 0.68, 0.2, 0.92);
+          gl.drawArrays(gl.LINES, 0, padVertCount);
+        }
+        if (silkVertCount > 0) {
+          gl.bindBuffer(gl.ARRAY_BUFFER, silkBuf);
+          gl.vertexAttribPointer(aLinePos, 3, gl.FLOAT, false, 0, 0);
+          gl.uniform4f(uLineCol, 0.99, 0.91, 0.30, 0.92);
+          gl.drawArrays(gl.LINES, 0, silkVertCount);
+        }
         gl.enable(gl.DEPTH_TEST);
       }
     }
@@ -1077,6 +1112,32 @@
         ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.lineTo(p2[0], p2[1]); ctx.closePath();
       }
       ctx.stroke();
+
+      if (state.pads3dOn) {
+        ctx.strokeStyle = "rgba(250, 173, 51, 0.92)";
+        ctx.beginPath();
+        for (const pad of model.pad_outlines_mm || []) {
+          const pts = pad.corners_mm || [];
+          for (let i = 0; i < pts.length; i++) {
+            const a = pts[i], b = pts[(i + 1) % pts.length];
+            const pa = project(a[0], a[1], 0.015), pb = project(b[0], b[1], 0.015);
+            ctx.moveTo(pa[0], pa[1]); ctx.lineTo(pb[0], pb[1]);
+          }
+        }
+        ctx.stroke();
+
+        const rawSilk = model.silkscreen_lines_mm || [];
+        if (rawSilk.length >= 4) {
+          ctx.strokeStyle = "rgba(252, 232, 77, 0.92)";
+          ctx.beginPath();
+          for (let i = 0; i + 3 < rawSilk.length; i += 4) {
+            const pa = project(rawSilk[i], rawSilk[i + 1], 0.018);
+            const pb = project(rawSilk[i + 2], rawSilk[i + 3], 0.018);
+            ctx.moveTo(pa[0], pa[1]); ctx.lineTo(pb[0], pb[1]);
+          }
+          ctx.stroke();
+        }
+      }
     }
 
     return { init, setModel, setPreset, resize, render };

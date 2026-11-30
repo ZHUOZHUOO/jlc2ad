@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, fields
@@ -590,6 +591,7 @@ def import_parts(
     style_profile: StyleProfile | dict | None = None,
     fetcher: Callable[..., FetchedPart] | None = None,
     progress_callback: Callable[[PartOutcome], None] | None = None,
+    parallel_fetch: bool | None = None,
 ) -> ImportSummary:
     """Generate and verify all candidates before replacing any output files.
 
@@ -632,61 +634,81 @@ def import_parts(
                 if state.current is not None:
                     reader(state.current)
 
-        for index, cid in enumerate(ids):
-            work = tmp / str(index)
-            work.mkdir()
-            outcome = PartOutcome(lcsc=cid)
-            try:
-                part = _fetch_part(get_part, cid, (export_libraries and embed_3d) or steps is not None)
-                downloaded = _downloaded(part)
-                outcome.warnings.extend(part.warnings)
-                sch = folder / f"{cid}.SchLib" if per_part else sch_path
-                pcb = folder / f"{cid}.PcbLib" if per_part else pcb_path
-                converted = convert_part(
-                    part, embed_3d=export_libraries and embed_3d, restyle=restyle,
-                    style_profile=style_profile, target_pcblib_name=pcb.name if pcb is not None else None,
-                    temp_dir=work,
-                )
-                outcome.warnings = list(dict.fromkeys([*outcome.warnings, *converted.warnings]))
-                outcome.blockers = list(converted.blockers)
-                if converted.blockers:
-                    raise ValueError("Conversion blocked: " + "; ".join(converted.blockers))
-
-                changes = []
-                footprint_key = None
-                if export_libraries:
-                    if require_3d and converted.embedded_model_count == 0:
-                        raise ValueError(f"{cid} has no usable embedded 3D STEP model")
-                    changes, footprint_key = _prepare_library_changes(
-                        converted,
-                        _output(outputs, tmp, sch, "schlib") if sch is not None else None,
-                        _output(outputs, tmp, pcb, "pcblib") if pcb is not None else None,
-                        on_conflict, batch_footprints, work, outcome,
+        need_3d = (export_libraries and embed_3d) or steps is not None
+        use_parallel = (fetcher is None if parallel_fetch is None else bool(parallel_fetch)) and len(ids) > 1
+        prefetch_pool = (
+            ThreadPoolExecutor(max_workers=min(4, len(ids)), thread_name_prefix="jlc2ad-impfetch")
+            if use_parallel
+            else None
+        )
+        prefetch_futures = (
+            [prefetch_pool.submit(_fetch_part, get_part, cid, need_3d) for cid in ids]
+            if prefetch_pool is not None
+            else None
+        )
+        try:
+            for index, cid in enumerate(ids):
+                work = tmp / str(index)
+                work.mkdir()
+                outcome = PartOutcome(lcsc=cid)
+                try:
+                    part = (
+                        prefetch_futures[index].result()
+                        if prefetch_futures is not None
+                        else _fetch_part(get_part, cid, need_3d)
                     )
-                elif require_3d and not downloaded:
-                    raise ValueError(f"{cid} has no downloaded 3D STEP model")
+                    downloaded = _downloaded(part)
+                    outcome.warnings.extend(part.warnings)
+                    sch = folder / f"{cid}.SchLib" if per_part else sch_path
+                    pcb = folder / f"{cid}.PcbLib" if per_part else pcb_path
+                    converted = convert_part(
+                        part, embed_3d=export_libraries and embed_3d, restyle=restyle,
+                        style_profile=style_profile, target_pcblib_name=pcb.name if pcb is not None else None,
+                        temp_dir=work,
+                    )
+                    outcome.warnings = list(dict.fromkeys([*outcome.warnings, *converted.warnings]))
+                    outcome.blockers = list(converted.blockers)
+                    if converted.blockers:
+                        raise ValueError("Conversion blocked: " + "; ".join(converted.blockers))
 
-                if steps is not None:
-                    if not downloaded:
-                        outcome.warnings.append(f"{cid} has no downloaded STEP model to export")
-                    changes.extend(_prepare_step_changes(downloaded, steps, outputs, tmp, work, on_conflict, outcome))
+                    changes = []
+                    footprint_key = None
+                    if export_libraries:
+                        if require_3d and converted.embedded_model_count == 0:
+                            raise ValueError(f"{cid} has no usable embedded 3D STEP model")
+                        changes, footprint_key = _prepare_library_changes(
+                            converted,
+                            _output(outputs, tmp, sch, "schlib") if sch is not None else None,
+                            _output(outputs, tmp, pcb, "pcblib") if pcb is not None else None,
+                            on_conflict, batch_footprints, work, outcome,
+                        )
+                    elif require_3d and not downloaded:
+                        raise ValueError(f"{cid} has no downloaded 3D STEP model")
 
-                for output, candidate in changes:
-                    output.current = candidate
-                    outcome.paths.append(str(output.path))
-                if footprint_key is not None:
-                    batch_footprints.setdefault(footprint_key, cid)
-                if not changes:
-                    outcome.status = "skipped"
-            except Exception as error:
-                outcome.status = "failed"
-                outcome.error = str(error) or type(error).__name__
-                outcome.symbol_action = None
-                outcome.footprint_action = None
-                outcome.step_action = None
-            summary.outcomes.append(outcome)
-            if progress_callback is not None:
-                progress_callback(outcome)
+                    if steps is not None:
+                        if not downloaded:
+                            outcome.warnings.append(f"{cid} has no downloaded STEP model to export")
+                        changes.extend(_prepare_step_changes(downloaded, steps, outputs, tmp, work, on_conflict, outcome))
+
+                    for output, candidate in changes:
+                        output.current = candidate
+                        outcome.paths.append(str(output.path))
+                    if footprint_key is not None:
+                        batch_footprints.setdefault(footprint_key, cid)
+                    if not changes:
+                        outcome.status = "skipped"
+                except Exception as error:
+                    outcome.status = "failed"
+                    outcome.error = str(error) or type(error).__name__
+                    outcome.symbol_action = None
+                    outcome.footprint_action = None
+                    outcome.step_action = None
+                summary.outcomes.append(outcome)
+                if progress_callback is not None:
+                    progress_callback(outcome)
+        finally:
+            if prefetch_pool is not None:
+                prefetch_pool.shutdown(wait=False, cancel_futures=True)
 
         _publish(outputs.values(), backup)
     return summary

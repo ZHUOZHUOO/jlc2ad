@@ -6,14 +6,14 @@
 
 **jlc2ad** 是一款面向 Altium Designer 的嘉立创（LCSC / EasyEDA）元器件联网搜索、在线高保真预览与原生库入库工具。支持在现代三栏桌面工作台中实时浏览原理图、分层 PCB 封装与 3D 模型，直接无损合并到已有 `.SchLib` / `.PcbLib`（自动嵌入原始高精度 STEP），同时提供完整的命令行（CLI）接口供脚本与 AI 操控，**全程零缓存、零中间文件残留**。
 
-> **免安装直接下载**：前往 **[GitHub Releases 最新版本](https://github.com/ZHUOZHUOO/jlc2ad/releases/latest)**，或直接下载当前便携版 **[jlc2ad-v1.1.0-win64.zip](https://github.com/ZHUOZHUOO/jlc2ad/releases/download/v1.1.0/jlc2ad-v1.1.0-win64.zip)**（Windows 10/11 64 位，无需安装 Python 或 Altium Designer）。
+> **免安装直接下载**：前往 **[GitHub Releases 最新版本](https://github.com/ZHUOZHUOO/jlc2ad/releases/latest)**，或直接下载当前便携版 **[jlc2ad-v1.2.0-win64.zip](https://github.com/ZHUOZHUOO/jlc2ad/releases/download/v1.2.0/jlc2ad-v1.2.0-win64.zip)**（Windows 10/11 64 位，无需安装 Python 或 Altium Designer）。
 
 ---
 
 ## 快速上手（便携绿色版）
 
 ### 第一步：下载与解压
-1. 从 [Releases 页面](https://github.com/ZHUOZHUOO/jlc2ad/releases/latest) 下载 `jlc2ad-v1.1.0-win64.zip`。
+1. 从 [Releases 页面](https://github.com/ZHUOZHUOO/jlc2ad/releases/latest) 下载 `jlc2ad-v1.2.0-win64.zip`。
 2. **解压整个 `jlc2ad/` 文件夹**到任意本地路径（例如 `D:\Tools\jlc2ad\`）。
    > 请保留目录内同级的 `_internal/` 文件夹，不要只单独拷贝 `.exe` 文件。
 3. 系统要求：**Windows 10 / 11（64 位）**，桌面端直接复用系统内置的 **Microsoft Edge WebView2 Runtime**（Win11 及常规更新后的 Win10 均已自带），全本地资源运行、零外部 CDN。
@@ -25,7 +25,7 @@
 2. **在线高保真预览与预检**：点击左侧任意搜索卡片，中栏会渐进加载：
    - **原理图（Schematic）**：所见即所得的 Altium 原生矢量图，支持滚轮缩放、拖拽平移、网格开关；多单元器件自动提供 `Part A / Part B / ...` 切换。
    - **PCB 封装（Footprint）**：按图层分组渲染，可独立开关顶/底层铜皮、丝印、阻焊、钢网、钻孔、机械层，实时检查焊盘与定位孔。
-   - **3D 模型（WebGL）**：自动加载彩色可旋转 3D 模型并支持 `Z=0` 焊盘叠加、顶/正/侧/等轴测视角切换与外形尺寸 HUD（预览阶段使用立创轻量网格提速，正式入库仍嵌入原始高精度 STEP）。
+   - **3D 模型（WebGL）**：自动加载彩色可旋转 3D 模型并支持 **「封装叠加」**（Z=0 焊盘轮廓 + 丝印同屏对照）、顶/正/侧/等轴测视角切换与外形尺寸 HUD（双节点竞速 + 立创轻量网格高速预览，正式入库仍嵌入原始高精度 STEP）。
    - **底部预检条**：实时显示是否可无损转换、阻断原因或提示，以及直达数据手册（Datasheet）链接。
 3. **加入待入库队列**：点击卡片上的 **`+ 加入`**，或切换到左侧「入库队列」标签页批量粘贴多个 C 编号（支持空格、换行及中英文逗号/分号分隔），也可直接导入 `.txt` / `.json` 清单文件。
 4. **选择目标库并导入**：
@@ -109,7 +109,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m jlc2ad.gui --self-test
 ```
 
-测试套件包含 100 项离线回归与集成用例，基于 12 颗真实器件快照并通过 OpenCASCADE 在系统临时目录生成测试 STEP，完整覆盖搜索、预览、精确无损与非铜层曲面逼近、合并事务、CLI 与 WebView2 自检。
+测试套件包含 103 项离线回归与集成用例，基于 12 颗真实器件快照并通过 OpenCASCADE 在系统临时目录生成测试 STEP，完整覆盖搜索、预览、精确无损与非铜层曲面逼近、双节点竞速、封装叠加、合并事务、CLI 与 WebView2 自检。
 
 ### 自行构建 Windows 便携 EXE
 

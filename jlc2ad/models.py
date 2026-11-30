@@ -166,6 +166,7 @@ class PreviewModel3D:
     vertices: list[float]
     triangles: list[int]
     pad_outlines_mm: list[dict[str, Any]] = field(default_factory=list)
+    silkscreen_lines_mm: list[float] = field(default_factory=list)
     model_count: int = 0
     triangle_count: int = 0
     decimated: bool = False

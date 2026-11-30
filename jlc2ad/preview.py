@@ -20,6 +20,7 @@ from .geometry import (
     pad_outline_mm,
     placed_mesh,
     placement_from_display_anchor,
+    silkscreen_segments_mm,
     step_geometry_from_bytes,
 )
 from .models import FetchedPart, PartPreview, PreviewLayer, PreviewModel3D, StyleProfile
@@ -95,6 +96,7 @@ def _build_preview_3d(
     warnings: list[str],
     *,
     models: list | None = None,
+    silkscreen_lines_mm: list[float] | None = None,
 ) -> tuple[PreviewModel3D | None, int]:
     head = part.footprint_data.get("head", {})
     origin = (float(head["x"]), float(head["y"]))
@@ -205,6 +207,7 @@ def _build_preview_3d(
             vertices=all_vertices,
             triangles=all_triangles,
             pad_outlines_mm=pad_outlines,
+            silkscreen_lines_mm=list(silkscreen_lines_mm or []),
             model_count=model_count,
             triangle_count=len(all_triangles) // 3,
             decimated=decimated,
@@ -221,16 +224,17 @@ def _clean_meta_text(value: object) -> str:
     return "" if text.lower() in ("null", "none", "undefined") else text
 
 
-def render_part_preview_2d(
+def render_part_preview_2d_with_overlay(
     part: FetchedPart,
     *,
     restyle: bool = True,
     style_profile: StyleProfile | Mapping | None = None,
-) -> tuple[PartPreview, list[dict]]:
-    """Render native Altium Schematic & Footprint SVGs from an in-memory FetchedPart."""
+) -> tuple[PartPreview, list[dict], list[float]]:
+    """Render native Altium Schematic & Footprint SVGs plus 3D overlay pad/silkscreen geometry."""
     normalized = fetch.normalize_part_id(part.lcsc)
     result = PartPreview(lcsc=normalized)
     pad_outlines: list[dict] = []
+    silkscreen_lines: list[float] = []
 
     with TemporaryDirectory(prefix="jlc2ad_preview2d_") as name:
         tmp = Path(name)
@@ -293,6 +297,7 @@ def render_part_preview_2d(
                 if reloaded_pcb.footprints:
                     fp = reloaded_pcb.footprints[0]
                     pad_outlines = [pad_outline_mm(pad) for pad in fp.pads]
+                    silkscreen_lines = silkscreen_segments_mm(fp)
                     svg_text = fp.to_svg()
                     result.footprint_svg = svg_text
                     result.footprint_layers = _parse_footprint_layers(svg_text)
@@ -306,6 +311,19 @@ def render_part_preview_2d(
                 result.blockers.append(result.error)
             result.convertible = False
 
+    return result, pad_outlines, silkscreen_lines
+
+
+def render_part_preview_2d(
+    part: FetchedPart,
+    *,
+    restyle: bool = True,
+    style_profile: StyleProfile | Mapping | None = None,
+) -> tuple[PartPreview, list[dict]]:
+    """Render native Altium Schematic & Footprint SVGs from an in-memory FetchedPart."""
+    result, pad_outlines, _ = render_part_preview_2d_with_overlay(
+        part, restyle=restyle, style_profile=style_profile
+    )
     return result, pad_outlines
 
 
@@ -314,6 +332,7 @@ def render_part_preview_3d(
     pad_outlines_mm: list[dict],
     *,
     models: list | None = None,
+    silkscreen_lines_mm: list[float] | None = None,
 ) -> tuple[PreviewModel3D | None, int, list[str]]:
     """Build interactive 3D preview mesh (OBJ fast path with parallel STEP fallback)."""
     warnings: list[str] = []
@@ -333,6 +352,7 @@ def render_part_preview_3d(
             Path(name),
             warnings,
             models=source_models,
+            silkscreen_lines_mm=silkscreen_lines_mm,
         )
 
     if ok_count and model_3d is not None:
@@ -367,7 +387,7 @@ def preview_part(
             part = fetcher(normalized, include_3d=include_3d)
             if fetch.normalize_part_id(part.lcsc) != normalized:
                 raise ValueError(f"Requested {normalized}, received {part.lcsc}")
-            result, pad_outlines = render_part_preview_2d(
+            result, pad_outlines, silkscreen_lines = render_part_preview_2d_with_overlay(
                 part, restyle=restyle, style_profile=style_profile
             )
             if include_3d:
@@ -377,7 +397,10 @@ def preview_part(
                 )
                 if has_payload:
                     model_3d, ok_count, extra_warnings = render_part_preview_3d(
-                        part, pad_outlines, models=part.models
+                        part,
+                        pad_outlines,
+                        models=part.models,
+                        silkscreen_lines_mm=silkscreen_lines,
                     )
                     result.model_3d = model_3d
                     result.embedded_model_count = ok_count
@@ -397,12 +420,15 @@ def preview_part(
         if include_3d and has_refs:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 future_3d = pool.submit(fetch.fetch_preview_models, part)
-                result, pad_outlines = render_part_preview_2d(
+                result, pad_outlines, silkscreen_lines = render_part_preview_2d_with_overlay(
                     part, restyle=restyle, style_profile=style_profile
                 )
                 fetched_models, fetch_warnings = future_3d.result()
             model_3d, ok_count, extra_warnings = render_part_preview_3d(
-                part, pad_outlines, models=fetched_models
+                part,
+                pad_outlines,
+                models=fetched_models,
+                silkscreen_lines_mm=silkscreen_lines,
             )
             result.model_3d = model_3d
             result.embedded_model_count = ok_count
@@ -410,7 +436,7 @@ def preview_part(
                 dict.fromkeys([*result.warnings, *fetch_warnings, *extra_warnings])
             )
         else:
-            result, _ = render_part_preview_2d(
+            result, _, _ = render_part_preview_2d_with_overlay(
                 part, restyle=restyle, style_profile=style_profile
             )
             if include_3d and not has_refs:

@@ -17,7 +17,11 @@ from . import __version__, fetch
 from .fetch import normalize_part_id, parse_part_list, parse_part_text
 from .library import import_parts, inspect_parts, list_library
 from .models import FetchedModel, FetchedPart
-from .preview import preview_part, render_part_preview_2d, render_part_preview_3d
+from .preview import (
+    preview_part,
+    render_part_preview_2d_with_overlay,
+    render_part_preview_3d,
+)
 from .search import search_parts
 
 _PREVIEW_CACHE_LIMIT = 16
@@ -50,13 +54,17 @@ class WorkbenchApi:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._preview_cache: OrderedDict[tuple[str, bool, bool], dict[str, Any]] = OrderedDict()
         self._part_cache: OrderedDict[str, FetchedPart] = OrderedDict()
-        self._preview_2d_cache: OrderedDict[tuple[str, bool], tuple[dict[str, Any], list[dict[str, Any]]]] = OrderedDict()
+        self._preview_2d_cache: OrderedDict[
+            tuple[str, bool], tuple[dict[str, Any], list[dict[str, Any]], list[float]]
+        ] = OrderedDict()
         self._preview_3d_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._inflight_3d: dict[str, Future] = {}
+        self._inflight_step: dict[str, Future] = {}
         self._known_model_uuids: OrderedDict[str, str] = OrderedDict()
         self._obj_cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
         self._inflight_obj: dict[str, Future] = {}
         self._preview_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="jlc2ad-pv3d")
+        self._step_prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="jlc2ad-step")
 
     @staticmethod
     def _clone_part(part: FetchedPart) -> FetchedPart:
@@ -77,6 +85,7 @@ class WorkbenchApi:
             self._part_cache.pop(cid, None)
             self._preview_3d_cache.pop(cid, None)
             self._inflight_3d.pop(cid, None)
+            self._inflight_step.pop(cid, None)
             uid = self._known_model_uuids.get(cid)
             if uid:
                 self._obj_cache.pop(uid, None)
@@ -91,6 +100,7 @@ class WorkbenchApi:
     ) -> FetchedPart:
         normalized = normalize_part_id(cid)
         if not force_refresh:
+            inflight_step: Future | None = None
             with self._lock:
                 cached = self._part_cache.get(normalized)
                 if cached is not None:
@@ -103,10 +113,22 @@ class WorkbenchApi:
                     has_refs = bool(fetch.extract_model_refs(cached.footprint_data))
                     if has_step or not has_refs:
                         return self._clone_part(cached)
-                    # Reuse cached JSON and fetch only the STEP model payloads.
                     base_part = self._clone_part(cached)
                 else:
                     base_part = None
+                if include_3d:
+                    existing_step = self._inflight_step.get(normalized)
+                    if existing_step is not None:
+                        inflight_step = existing_step
+
+            if inflight_step is not None:
+                try:
+                    fetched = inflight_step.result()
+                except Exception:
+                    fetched = None
+                if fetched is not None:
+                    return self._clone_part(fetched)
+
             if base_part is not None:
                 step_models, step_warnings = fetch.fetch_part_models(base_part)
                 updated = replace(
@@ -122,6 +144,59 @@ class WorkbenchApi:
         with self._lock:
             self._put_lru(self._part_cache, normalized, part)
         return self._clone_part(part)
+
+    def _prefetch_one_step_part(self, normalized: str) -> FetchedPart:
+        try:
+            with self._lock:
+                cached = self._part_cache.get(normalized)
+                base_part = self._clone_part(cached) if cached is not None else None
+            if base_part is not None:
+                has_step = any(m.status == "downloaded" and m.step_bytes for m in base_part.models)
+                has_refs = bool(fetch.extract_model_refs(base_part.footprint_data))
+                if has_step or not has_refs:
+                    return base_part
+                step_models, step_warnings = fetch.fetch_part_models(base_part)
+                updated = replace(
+                    base_part,
+                    models=step_models,
+                    warnings=list(dict.fromkeys([*base_part.warnings, *step_warnings])),
+                )
+                with self._lock:
+                    self._put_lru(self._part_cache, normalized, updated)
+                return updated
+            part = fetch.fetch_part(normalized, include_3d=True)
+            with self._lock:
+                self._put_lru(self._part_cache, normalized, part)
+            return part
+        finally:
+            with self._lock:
+                self._inflight_step.pop(normalized, None)
+
+    def preload_queue_parts(self, part_ids: list[str], embed_3d: bool = True) -> dict[str, Any]:
+        """Silently prefetch full STEP models in memory for newly queued parts."""
+        if not embed_3d or not isinstance(part_ids, list):
+            return {"ok": True, "data": 0}
+        scheduled = 0
+        for raw in part_ids[:8]:
+            try:
+                normalized = normalize_part_id(str(raw))
+            except ValueError:
+                continue
+            with self._lock:
+                cached = self._part_cache.get(normalized)
+                if cached is not None:
+                    has_step = any(m.status == "downloaded" and m.step_bytes for m in cached.models)
+                    has_refs = bool(fetch.extract_model_refs(cached.footprint_data))
+                    if has_step or not has_refs:
+                        continue
+                existing = self._inflight_step.get(normalized)
+                if existing is not None and not existing.done():
+                    continue
+                self._inflight_step[normalized] = self._step_prefetch_pool.submit(
+                    self._prefetch_one_step_part, normalized
+                )
+                scheduled += 1
+        return {"ok": True, "data": scheduled}
 
     def _start_preload_uid(self, uid: str) -> None:
         if not uid:
@@ -220,10 +295,12 @@ class WorkbenchApi:
                 # Overlap lightweight 3D model download with 2D SVG rendering.
                 self._start_preload_3d(normalized, part)
 
-            preview, pad_outlines = render_part_preview_2d(part, restyle=restyle_flag)
+            preview, pad_outlines, silkscreen_lines = render_part_preview_2d_with_overlay(
+                part, restyle=restyle_flag
+            )
             payload = asdict(preview)
             with self._lock:
-                self._put_lru(self._preview_2d_cache, key, (payload, pad_outlines))
+                self._put_lru(self._preview_2d_cache, key, (payload, pad_outlines, silkscreen_lines))
                 cached_3d = self._preview_3d_cache.get(normalized)
             if preload_3d and cached_3d is not None:
                 payload = dict(payload)
@@ -250,15 +327,19 @@ class WorkbenchApi:
             with self._lock:
                 future = None if force_refresh else self._inflight_3d.pop(normalized, None)
                 pad_outlines: list[dict[str, Any]] = []
+                silkscreen_lines: list[float] = []
                 for restyle_flag in (True, False):
                     entry = self._preview_2d_cache.get((normalized, restyle_flag))
                     if entry is not None:
                         pad_outlines = entry[1]
+                        silkscreen_lines = entry[2] if len(entry) > 2 else []
                         break
 
             part = self._get_or_fetch_part(normalized, include_3d=False, force_refresh=False)
             if not pad_outlines:
-                _, pad_outlines = render_part_preview_2d(part, restyle=True)
+                _, pad_outlines, silkscreen_lines = render_part_preview_2d_with_overlay(
+                    part, restyle=True
+                )
 
             fetched_models = None
             fetch_warnings: list[str] = []
@@ -296,6 +377,7 @@ class WorkbenchApi:
                 part,
                 pad_outlines,
                 models=fetched_models,
+                silkscreen_lines_mm=silkscreen_lines,
             )
             payload = {
                 "lcsc": normalized,
@@ -442,6 +524,7 @@ class WorkbenchApi:
                     restyle=restyle,
                     fetcher=self._get_or_fetch_part,
                     progress_callback=on_progress,
+                    parallel_fetch=True,
                 )
                 payload = asdict(summary)
                 payload.update(

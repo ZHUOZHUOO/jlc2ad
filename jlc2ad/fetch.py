@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import gzip
 import json
 import math
 import re
+import threading
 import time
 import zlib
 from http.client import HTTPException
@@ -22,6 +23,13 @@ _PART_ID = re.compile(r"[Cc][1-9][0-9]{0,11}")
 _MODEL_UUID = re.compile(r"[a-fA-F0-9]{32}")
 _MAX_DOWNLOAD = 80 * 1024 * 1024
 _MODEL_HOSTS = ("modules.lceda.cn", "modules.easyeda.com")
+_API_HOSTS = ("lceda.cn", "easyeda.com")
+_API_PREF_LOCK = threading.Lock()
+_PREFERRED_API_HOST: str | None = None
+
+
+class _DownloadAborted(Exception):
+    """Internal signal raised when a slower raced host is canceled after another host wins."""
 
 
 def normalize_part_id(value: str) -> str:
@@ -83,25 +91,71 @@ def _decompress_response(data: bytes, response, limit: int) -> bytes:
     return data
 
 
-def _download(url, timeout, retries, decode):
+def _download(url, timeout, retries, decode, *, stop_event: threading.Event | None = None):
     request = Request(url, headers={
         "User-Agent": f"jlc2ad/{__version__}",
         "Accept": "*/*",
         "Accept-Encoding": "gzip, deflate",
     })
     for attempt in range(retries + 1):
+        if stop_event is not None and stop_event.is_set():
+            raise _DownloadAborted()
         try:
             with urlopen(request, timeout=timeout) as response:
-                data = response.read(_MAX_DOWNLOAD + 1)
-                if len(data) > _MAX_DOWNLOAD:
-                    raise ValueError("Download exceeds 80 MiB")
-                data = _decompress_response(data, response, _MAX_DOWNLOAD)
+                chunks = []
+                total = 0
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        raise _DownloadAborted()
+                    chunk = response.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _MAX_DOWNLOAD:
+                        raise ValueError("Download exceeds 80 MiB")
+                    chunks.append(chunk)
+                data = _decompress_response(b"".join(chunks), response, _MAX_DOWNLOAD)
             return decode(data)
+        except _DownloadAborted:
+            raise
         except (OSError, HTTPException, ValueError, zlib.error) as exc:
             permanent = isinstance(exc, HTTPError) and exc.code in (400, 401, 403, 404)
-            if permanent or attempt == retries:
+            if permanent or attempt == retries or (stop_event is not None and stop_event.is_set()):
                 raise RuntimeError(f"{url}: {exc}") from exc
             time.sleep(0.5 * (attempt + 1))
+
+
+def _download_fastest(urls: list[str], timeout: float, retries: int, decode):
+    """Race mirror URLs concurrently and return (payload, winning_url) from the fastest valid host."""
+    if len(urls) == 1:
+        return _download(urls[0], timeout, retries, decode), urls[0]
+
+    stop_event = threading.Event()
+    pool = ThreadPoolExecutor(max_workers=len(urls), thread_name_prefix="jlc2ad-dl")
+    future_to_url = {
+        pool.submit(_download, url, timeout, retries, decode, stop_event=stop_event): url
+        for url in urls
+    }
+    pending = set(future_to_url)
+    errors: list[str] = []
+    try:
+        while pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in done:
+                url = future_to_url[fut]
+                try:
+                    result = fut.result()
+                except _DownloadAborted:
+                    continue
+                except Exception as exc:
+                    errors.append(str(exc))
+                else:
+                    stop_event.set()
+                    return result, url
+        raise RuntimeError(" | ".join(errors) if errors else "All model hosts failed")
+    finally:
+        stop_event.set()
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _object(value, label):
@@ -182,56 +236,115 @@ def extract_model_refs(
     return refs
 
 
+def _download_staggered(
+    hosts: tuple[str, ...],
+    url_for_host,
+    timeout: float,
+    retries: int,
+    decode,
+    *,
+    stagger_sec: float = 0.35,
+):
+    """Try primary host first; if slow (> stagger_sec), race fallback host concurrently."""
+    global _PREFERRED_API_HOST
+    with _API_PREF_LOCK:
+        pref = _PREFERRED_API_HOST
+    ordered = (pref, *[h for h in hosts if h != pref]) if pref in hosts else hosts
+    if len(ordered) == 1:
+        url = url_for_host(ordered[0])
+        return _download(url, timeout, retries, decode), url
+
+    primary_host, backup_host = ordered[0], ordered[1]
+    primary_url, backup_url = url_for_host(primary_host), url_for_host(backup_host)
+    stop_event = threading.Event()
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="jlc2ad-api")
+    errors: list[str] = []
+    try:
+        f1 = pool.submit(_download, primary_url, timeout, retries, decode, stop_event=stop_event)
+        done, pending = wait({f1}, timeout=stagger_sec)
+        if done:
+            try:
+                return f1.result(), primary_url
+            except Exception as exc:
+                errors.append(str(exc))
+            # Primary failed quickly; try backup host directly without updating host preference.
+            try:
+                return _download(backup_url, timeout, retries, decode), backup_url
+            except Exception as exc:
+                errors.append(str(exc))
+                raise RuntimeError(" | ".join(errors)) from exc
+
+        # Primary is slow; race backup host in parallel and remember which host wins on speed.
+        f2 = pool.submit(_download, backup_url, timeout, retries, decode, stop_event=stop_event)
+        fut_meta = {f1: (primary_host, primary_url), f2: (backup_host, backup_url)}
+        pending = {f1, f2}
+        while pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in done:
+                host, url = fut_meta[fut]
+                try:
+                    result = fut.result()
+                except _DownloadAborted:
+                    continue
+                except Exception as exc:
+                    errors.append(str(exc))
+                else:
+                    stop_event.set()
+                    with _API_PREF_LOCK:
+                        _PREFERRED_API_HOST = host
+                    return result, url
+        raise RuntimeError(" | ".join(errors) if errors else "All API hosts failed")
+    finally:
+        stop_event.set()
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def _download_one_step(cid: str, uid: str, attrs: dict, timeout: float, retries: int) -> FetchedModel:
     model = FetchedModel(uuid=uid, source_transform=attrs, filename=f"{cid}_{uid[:8]}.step")
-    errors = []
-    for host in _MODEL_HOSTS:
-        model.source_url = f"https://{host}/qAxj6KHrDKw4blvCG8QJPs7Y/{uid}"
-        try:
-            model.step_bytes = _download(model.source_url, timeout, retries, _decode_step)
-        except RuntimeError as exc:
-            errors.append(str(exc))
-        else:
-            model.status = "downloaded"
-            break
-    if model.status == "missing":
-        model.error = " | ".join(errors)
+    urls = [f"https://{host}/qAxj6KHrDKw4blvCG8QJPs7Y/{uid}" for host in _MODEL_HOSTS]
+    try:
+        data, winning_url = _download_fastest(urls, timeout, retries, _decode_step)
+    except RuntimeError as exc:
+        model.source_url = urls[-1]
+        model.error = str(exc)
+    else:
+        model.step_bytes = data
+        model.source_url = winning_url
+        model.status = "downloaded"
     return model
 
 
 def download_preview_obj(uid: str, *, timeout: float = 15, retries: int = 1) -> tuple[bytes | None, str]:
-    """Download lightweight EasyEDA OBJ bytes for a validated 32-hex 3D model UUID."""
+    """Download lightweight EasyEDA OBJ bytes by racing both model hosts."""
     if not isinstance(uid, str) or not _MODEL_UUID.fullmatch(uid):
         return None, ""
-    for host in _MODEL_HOSTS:
-        url = f"https://{host}/3dmodel/{uid}"
-        try:
-            return _download(url, timeout, retries, _decode_obj), url
-        except RuntimeError:
-            continue
-    return None, ""
+    urls = [f"https://{host}/3dmodel/{uid}" for host in _MODEL_HOSTS]
+    try:
+        return _download_fastest(urls, timeout, retries, _decode_obj)
+    except RuntimeError:
+        return None, ""
 
 
 def _download_one_preview_model(cid: str, uid: str, attrs: dict, timeout: float, retries: int) -> FetchedModel:
-    """Download lightweight OBJ for fast 3D preview; fall back to STEP if OBJ is unavailable."""
+    """Download lightweight OBJ for fast 3D preview (racing mirrors); fall back to STEP if unavailable."""
     model = FetchedModel(uuid=uid, source_transform=attrs, filename=f"{cid}_{uid[:8]}.step")
-    errors = []
-    for host in _MODEL_HOSTS:
-        url = f"https://{host}/3dmodel/{uid}"
-        try:
-            model.obj_bytes = _download(url, timeout, retries, _decode_obj)
-        except RuntimeError as exc:
-            errors.append(str(exc))
-        else:
-            model.source_url = url
-            model.status = "downloaded"
-            return model
+    urls = [f"https://{host}/3dmodel/{uid}" for host in _MODEL_HOSTS]
+    errors: list[str] = []
+    try:
+        data, winning_url = _download_fastest(urls, timeout, retries, _decode_obj)
+    except RuntimeError as exc:
+        errors.append(str(exc))
+    else:
+        model.obj_bytes = data
+        model.source_url = winning_url
+        model.status = "downloaded"
+        return model
 
     # Fallback to STEP if OBJ endpoint is unavailable for this UUID
     step_model = _download_one_step(cid, uid, attrs, timeout, retries)
     if step_model.status == "downloaded":
         return step_model
-    model.error = " | ".join([*errors, *( [step_model.error] if step_model.error else [] )])
+    model.error = " | ".join([*errors, *([step_model.error] if step_model.error else [])])
     return model
 
 
@@ -296,19 +409,16 @@ def fetch_part(cid: str, *, include_3d: bool = True, timeout: float = 20, retrie
         raise ValueError("Timeout must be positive and finite.")
     if type(retries) is not int or retries < 0:
         raise ValueError("Retries must be a nonnegative integer.")
-    errors = []
-    for host in ("lceda.cn", "easyeda.com"):
-        url = f"https://{host}/api/products/{cid}/components?version=6.4.19.5"
-        try:
-            result, package, symbol, footprint, subparts = _download(
-                url, timeout, retries, lambda data: _decode_component(data, cid)
-            )
-        except RuntimeError as exc:
-            errors.append(str(exc))
-        else:
-            break
-    else:
-        raise RuntimeError(f"Could not fetch {cid}: " + " | ".join(errors))
+    try:
+        (result, package, symbol, footprint, subparts), url = _download_staggered(
+            _API_HOSTS,
+            lambda host: f"https://{host}/api/products/{cid}/components?version=6.4.19.5",
+            timeout,
+            retries,
+            lambda data: _decode_component(data, cid),
+        )
+    except RuntimeError as exc:
+        raise RuntimeError(f"Could not fetch {cid}: {exc}") from exc
 
     warnings = []
     models = _fetch_models(cid, footprint, timeout, retries, warnings) if include_3d else []

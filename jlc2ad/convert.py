@@ -1198,7 +1198,7 @@ def _add_step_body(
             )
         ):
             raise ValueError("Invalid STEP transform")
-        mesh = step_geometry_from_bytes(model.step_bytes, temp_dir)
+        mesh = step_geometry_from_bytes(model.step_bytes, temp_dir, placement_only=True)
         anchor = [value * MILS_MM for value in xy(location, origin)]
         placement = placement_from_display_anchor(mesh, rotation, anchor, lowest_z_mm)
         bbox = bounds(placed_mesh(mesh, placement))
