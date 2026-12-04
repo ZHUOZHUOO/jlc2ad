@@ -10,6 +10,20 @@
 
 ---
 
+## 界面预览
+
+![jlc2ad 3D 模型与封装叠加预览](docs/images/04-3d-footprint-overlay.png)
+
+| 联网搜索与原理图预览 | PCB 封装按层开关预览 |
+| :---: | :---: |
+| ![联网搜索与原理图预览](docs/images/01-workbench-search.png) | ![PCB 分层封装预览](docs/images/03-pcb-footprint-layers.png) |
+
+| 多单元原理图（Part A / Part B） | 批量队列入库与目标库清单 |
+| :---: | :---: |
+| ![多单元原理图预览](docs/images/02-schematic-multipart.png) | ![批量入库与目标库清单](docs/images/05-import-and-inventory.png) |
+
+---
+
 ## 快速上手（便携绿色版）
 
 ### 第一步：下载与解压

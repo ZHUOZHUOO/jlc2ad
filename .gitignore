@@ -37,6 +37,7 @@ Desktop.ini
 *.log
 tmp/
 temp/
+publish/
 *.SchLib
 *.PcbLib
 *.step
