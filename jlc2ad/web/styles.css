@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0f1117;
   --surface: #151923;
   --surface-2: #1c212f;
@@ -23,6 +24,7 @@
 }
 
 html[data-theme="light"] {
+  color-scheme: light;
   --bg: #eef2f7;
   --surface: #ffffff;
   --surface-2: #f6f8fc;
@@ -877,6 +879,24 @@ html, body {
   max-width: 380px;
   font-size: 12px;
   line-height: 1.6;
+}
+
+.viewport-stage.mode-schematic .stage-placeholder {
+  color: #475569;
+}
+
+.viewport-stage.mode-schematic .placeholder-title {
+  color: #0f172a;
+}
+
+.viewport-stage.mode-footprint .stage-placeholder,
+.viewport-stage.mode-model3d .stage-placeholder {
+  color: #94a3b8;
+}
+
+.viewport-stage.mode-footprint .placeholder-title,
+.viewport-stage.mode-model3d .placeholder-title {
+  color: #e6ebf5;
 }
 
 .stage-overlay {

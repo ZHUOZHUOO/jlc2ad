@@ -672,7 +672,376 @@ window = webview.create_window(
     background_color="#0f1117",
 )
 api.attach_window(window)
-webview.start(inspect_ui, window, gui="edgechromium")
+try:
+    webview.start(inspect_ui, window, gui="edgechromium")
+finally:
+    api.close()
+if not result["ok"]:
+    print(result["error"], file=sys.stderr)
+    raise SystemExit(1)
+"""
+        process = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+
+    def test_gui_bridge_refresh_reuses_3d_preload_and_close_shuts_down_pools(self):
+        from concurrent.futures import Future
+        from jlc2ad import gui
+        from jlc2ad.gui import WorkbenchApi
+        from jlc2ad.models import FetchedModel, PartPreview, PreviewModel3D
+
+        api = WorkbenchApi()
+        part = fixture_part("C14663", include_3d=False)
+        fake_preview = PartPreview(
+            lcsc="C14663",
+            design_item_id="CC0603KRX7R9BB104",
+            title="100nF",
+            footprint_name="C0603",
+            has_3d_model=True,
+            schematic_svg="<svg viewBox='0 0 10 10'></svg>",
+            footprint_svg="<svg viewBox='0 0 10 10'></svg>",
+        )
+        fake_mesh = PreviewModel3D(
+            bounds_mm=[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vertices=[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            triangles=[0, 1, 2],
+            triangle_count=1,
+        )
+        fake_model = FetchedModel(uuid="u1", source_transform={}, status="downloaded", obj_bytes=b"v 0 0 0\n")
+
+        try:
+            with (
+                patch("jlc2ad.fetch.fetch_part", return_value=part),
+                patch("jlc2ad.fetch.extract_model_refs", return_value=[("u1", {})]),
+                patch("jlc2ad.fetch.fetch_preview_models", return_value=([fake_model], [])) as fetch_3d,
+                patch("jlc2ad.gui.render_part_preview_2d_with_overlay", return_value=(fake_preview, [], [])),
+                patch("jlc2ad.gui.render_part_preview_3d", return_value=(fake_mesh, 1, [])) as render_3d,
+            ):
+                resp_2d = api.preview_part_2d("C14663", restyle=True, preload_3d=True, force_refresh=True)
+                self.assertTrue(resp_2d["ok"], resp_2d)
+                resp_3d = api.preview_part_3d("C14663", force_refresh=False)
+                self.assertTrue(resp_3d["ok"], resp_3d)
+                # Refreshing 2D already triggered a fresh 3D preload; stage 2 reuses it without a 2nd download.
+                self.assertEqual(fetch_3d.call_count, 1)
+                self.assertIsNotNone(render_3d.call_args.kwargs["models"])
+                self.assertNotIn("C14663", api._inflight_3d)
+
+                # Direct force_refresh=True pops any stale inflight 3D future instead of leaking it.
+                stale_future = Future()
+                api._inflight_3d["C14663"] = stale_future
+                resp_3d_forced = api.preview_part_3d("C14663", force_refresh=True)
+                self.assertTrue(resp_3d_forced["ok"], resp_3d_forced)
+                self.assertNotIn("C14663", api._inflight_3d)
+                self.assertIsNone(render_3d.call_args.kwargs["models"])
+        finally:
+            api.close()
+
+        # L6: close() shuts down both pools and is idempotent; main() always calls close() on exit.
+        self.assertTrue(api._preview_pool._shutdown)
+        self.assertTrue(api._step_prefetch_pool._shutdown)
+        api.close()
+
+        closed = []
+
+        class FakeApi(WorkbenchApi):
+            def close(self):
+                closed.append(True)
+                super().close()
+
+        fake_webview = SimpleNamespace(
+            create_window=Mock(return_value=object()),
+            start=Mock(side_effect=RuntimeError("boom")),
+        )
+        with (
+            patch.dict(sys.modules, {"webview": fake_webview}),
+            patch.object(gui, "WorkbenchApi", FakeApi),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                gui.main([])
+        self.assertEqual(closed, [True])
+
+    def test_gui_webview_regressions_busy_search_tabs_badge_and_styles(self):
+        script = r"""
+import sys, time
+import webview
+from jlc2ad.gui import WorkbenchApi, _web_dir
+
+api = WorkbenchApi()
+result = {"ok": False, "error": None}
+
+def inspect_ui(window):
+    try:
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if window.evaluate_js("Boolean(window.__jlc2adReady)"):
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("UI did not become ready")
+
+        # 1) M6: color-scheme and fixed-stage placeholder contrast across dark/light themes.
+        dark_scheme = window.evaluate_js('getComputedStyle(document.documentElement).colorScheme')
+        assert "dark" in dark_scheme, repr(dark_scheme)
+        window.evaluate_js('document.getElementById("viewport-stage").classList.add("mode-schematic")')
+        sch_title_dark = window.evaluate_js('getComputedStyle(document.querySelector(".placeholder-title")).color')
+        assert sch_title_dark == "rgb(15, 23, 42)", repr(sch_title_dark)
+
+        window.evaluate_js('document.getElementById("theme-toggle").click()')
+        light_scheme = window.evaluate_js('getComputedStyle(document.documentElement).colorScheme')
+        assert "light" in light_scheme, repr(light_scheme)
+        window.evaluate_js('''
+            const st = document.getElementById("viewport-stage");
+            st.classList.remove("mode-schematic");
+            st.classList.add("mode-model3d");
+        ''')
+        m3d_title_light = window.evaluate_js('getComputedStyle(document.querySelector(".placeholder-title")).color')
+        assert m3d_title_light == "rgb(230, 235, 245)", repr(m3d_title_light)
+        window.evaluate_js('document.getElementById("theme-toggle").click()')
+
+        # 2) H3: rejected start_import / start_inspect promises reset busy state cleanly.
+        window.evaluate_js(r'''
+            (() => {
+              window.pywebview.api.parse_parts = async () => ({ ok: true, data: ["C14663"] });
+              window.pywebview.api.start_import = async () => { throw new Error("导入桥接异常"); };
+              window.pywebview.api.start_inspect = async () => { throw new Error("预检桥接异常"); };
+              window.pywebview.api.preview_part_2d = async (cid, restyle, include3d, forceRefresh) => {
+                window.__pv2dCalls = (window.__pv2dCalls || []);
+                window.__pv2dCalls.push({ cid, forceRefresh });
+                if (window.__hold2d) {
+                  return await new Promise((resolve) => { window.__release2d = resolve; });
+                }
+                return {
+                  ok: true,
+                  data: {
+                    lcsc: cid,
+                    design_item_id: cid,
+                    title: cid,
+                    convertible: true,
+                    has_3d_model: true,
+                    model_3d: null,
+                    blockers: [],
+                    warnings: [],
+                    footprint_layers: [],
+                    schematic_svg: '<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
+                    footprint_svg: '<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
+                  },
+                };
+              };
+              window.pywebview.api.preview_part_3d = async (cid, forceRefresh) => {
+                window.__pv3dCalls = (window.__pv3dCalls || []);
+                window.__pv3dCalls.push({ cid, forceRefresh });
+                return {
+                  ok: true,
+                  data: {
+                    lcsc: cid,
+                    embedded_model_count: 1,
+                    warnings: [],
+                    model_3d: {
+                      vertices: [0,0,0, 2,0,0, 0,2,1],
+                      triangles: [0,1,2],
+                      bounds_mm: [0,0,0, 2,2,1],
+                      triangle_count: 1,
+                      pad_outlines_mm: [
+                        { corners_mm: [[0,0],[1,0],[1,1],[0,1]] },
+                        { corners_mm: [[2,0],[3,0],[3,1],[2,1]] },
+                      ],
+                      silkscreen_lines_mm: [0,0,2,0, 2,0,2,2],
+                    },
+                  },
+                };
+              };
+              document.getElementById("batch-input").value = "C14663";
+              document.getElementById("batch-add-btn").click();
+            })();
+        ''')
+        time.sleep(0.2)
+        window.evaluate_js('document.getElementById("run-import-btn").click()')
+        time.sleep(0.15)
+        assert window.evaluate_js('document.getElementById("run-import-btn").disabled') is False
+        assert "导入桥接异常" in window.evaluate_js('document.getElementById("log-output").textContent')
+
+        window.evaluate_js('document.getElementById("run-inspect-btn").click()')
+        time.sleep(0.15)
+        assert window.evaluate_js('document.getElementById("run-inspect-btn").disabled') is False
+        assert "预检桥接异常" in window.evaluate_js('document.getElementById("log-output").textContent')
+
+        # 3) L1: clicking refresh sends forceRefresh=true to 2D and forceRefresh=false to 3D.
+        window.evaluate_js('window.__pv2dCalls = []; window.__pv3dCalls = []; document.getElementById("pv-refresh-btn").click()')
+        time.sleep(0.2)
+        pv2d = window.evaluate_js('window.__pv2dCalls')
+        pv3d = window.evaluate_js('window.__pv3dCalls')
+        assert pv2d and pv2d[-1]["forceRefresh"] is True, pv2d
+        assert pv3d and pv3d[-1]["forceRefresh"] is False, pv3d
+
+        # 4) M7: switch to 3D tab with pads > mesh verts, verify canvas renders without WebGL error.
+        window.evaluate_js('''document.querySelector('button[data-view-tab="model3d"]').click()''')
+        time.sleep(0.15)
+        gl_err = window.evaluate_js('''
+            (() => {
+              const c = document.getElementById("canvas-3d");
+              const g = c.getContext("webgl");
+              return g ? g.getError() : 0;
+            })()
+        ''')
+        assert gl_err == 0, gl_err
+
+        # 5) M8 (part 1): switching to 3D tab while a new 2D load is pending keeps spinner visible.
+        window.evaluate_js('''
+            window.__hold2d = true;
+            document.getElementById("pv-refresh-btn").click();
+        ''')
+        time.sleep(0.1)
+        window.evaluate_js('''document.querySelector('button[data-view-tab="model3d"]').click()''')
+        time.sleep(0.05)
+        loading_hidden = window.evaluate_js('document.getElementById("stage-loading").classList.contains("hidden")')
+        assert loading_hidden is False, "stage-loading should stay visible during pending 2D preview"
+        window.evaluate_js('''
+            window.__hold2d = false;
+            window.__release2d({
+              ok: true,
+              data: {
+                lcsc: "C14663", design_item_id: "C14663", title: "C14663",
+                convertible: true, has_3d_model: false, model_3d: null,
+                blockers: [], warnings: [], footprint_layers: [],
+                schematic_svg: '<svg viewBox="0 0 10 10"></svg>',
+                footprint_svg: '<svg viewBox="0 0 10 10"></svg>',
+              },
+            });
+        ''')
+        time.sleep(0.15)
+        assert window.evaluate_js('document.getElementById("stage-loading").classList.contains("hidden")') is True
+
+        # 6) M5: stale search response must not overwrite newer search results.
+        window.evaluate_js(r'''
+            (() => {
+              window.__slowSearchResolve = null;
+              window.pywebview.api.search_parts = async (query) => {
+                if (query === "SLOW_QUERY") {
+                  return await new Promise((resolve) => { window.__slowSearchResolve = resolve; });
+                }
+                return {
+                  ok: true,
+                  data: {
+                    total_count: 2,
+                    source_host: "fast.host",
+                    items: [
+                      { lcsc: "C111", manufacturer_part: "FAST_A", footprint: "0603", has_3d: false },
+                      { lcsc: "C222", manufacturer_part: "FAST_B", footprint: "0603", has_3d: false },
+                    ],
+                  },
+                };
+              };
+              document.getElementById("search-input").value = "SLOW_QUERY";
+              document.getElementById("search-form").dispatchEvent(new Event("submit", { cancelable: true }));
+              document.getElementById("search-input").value = "FAST_QUERY";
+              document.getElementById("search-form").dispatchEvent(new Event("submit", { cancelable: true }));
+            })();
+        ''')
+        time.sleep(0.15)
+        window.evaluate_js('''
+            window.__slowSearchResolve({
+              ok: true,
+              data: {
+                total_count: 1,
+                source_host: "slow.host",
+                items: [{ lcsc: "C999", manufacturer_part: "STALE_PART", footprint: "0805", has_3d: false }],
+              },
+            });
+        ''')
+        time.sleep(0.15)
+        search_text = window.evaluate_js('document.getElementById("search-results").textContent')
+        assert "FAST_A" in search_text and "STALE_PART" not in search_text, repr(search_text)
+        assert window.evaluate_js('document.getElementById("search-submit").disabled') is False
+
+        # 7) L7: PcbLib-only target inventory shows footprint count in inv-badge instead of 0.
+        window.evaluate_js('''
+            window.pywebview.api.list_targets = async () => ({
+              ok: true,
+              data: [{
+                schlib_path: null,
+                pcblib_path: "C:\\\\demo\\\\Only.PcbLib",
+                symbol_count: 0,
+                footprint_count: 3,
+                embedded_model_count: 2,
+                symbols: [],
+                footprints: [
+                  { name: "FP1", pad_count: 2, body_count: 1 },
+                  { name: "FP2", pad_count: 4, body_count: 1 },
+                  { name: "FP3", pad_count: 8, body_count: 0 },
+                ],
+                warnings: [],
+              }],
+            });
+            document.getElementById("run-list-btn").click();
+        ''')
+        time.sleep(0.15)
+        assert window.evaluate_js('document.getElementById("inv-badge").textContent') == "3"
+
+        # 8) M8 (part 2): starting a second job within 900ms cancels the first job's progress hide timer.
+        window.evaluate_js('''
+            (() => {
+              let nextJob = 0;
+              window.__job2Running = true;
+              window.pywebview.api.start_inspect = async () => {
+                nextJob += 1;
+                return { ok: true, data: { job_id: "job-" + nextJob, total: 1 } };
+              };
+              window.pywebview.api.get_job_status = async (jobId) => {
+                if (jobId === "job-1") {
+                  return {
+                    ok: true,
+                    data: {
+                      id: jobId, kind: "inspect", status: "done",
+                      total: 1, completed: 1, cursor: 0, events: [], result: [], error: null,
+                    },
+                  };
+                }
+                return {
+                  ok: true,
+                  data: {
+                    id: jobId, kind: "inspect", status: window.__job2Running ? "running" : "done",
+                    total: 1, completed: 0, cursor: 0, events: [], result: [], error: null,
+                  },
+                };
+              };
+              document.getElementById("run-inspect-btn").click();
+            })();
+        ''')
+        time.sleep(0.25)
+        # Job 1 finished (900ms hide timer armed); immediately start Job 2.
+        window.evaluate_js('document.getElementById("run-inspect-btn").click()')
+        time.sleep(1.0)
+        prog_hidden = window.evaluate_js('document.getElementById("job-progress-wrap").classList.contains("hidden")')
+        window.evaluate_js('window.__job2Running = false')
+        assert prog_hidden is False, "stale progress hide timer hid active job progress bar"
+
+        result["ok"] = True
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        window.destroy()
+
+window = webview.create_window(
+    "jlc2ad-ui-regressions-test",
+    url=str(_web_dir() / "index.html"),
+    js_api=api,
+    width=1280,
+    height=800,
+    hidden=True,
+    background_color="#0f1117",
+)
+api.attach_window(window)
+try:
+    webview.start(inspect_ui, window, gui="edgechromium")
+finally:
+    api.close()
 if not result["ok"]:
     print(result["error"], file=sys.stderr)
     raise SystemExit(1)

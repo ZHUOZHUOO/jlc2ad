@@ -66,6 +66,11 @@ class WorkbenchApi:
         self._preview_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="jlc2ad-pv3d")
         self._step_prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="jlc2ad-step")
 
+    def close(self) -> None:
+        """Cancel pending background prefetches so process exit does not stall."""
+        self._preview_pool.shutdown(wait=False, cancel_futures=True)
+        self._step_prefetch_pool.shutdown(wait=False, cancel_futures=True)
+
     @staticmethod
     def _clone_part(part: FetchedPart) -> FetchedPart:
         return replace(
@@ -325,7 +330,16 @@ class WorkbenchApi:
                         return {"ok": True, "data": cached_3d}
 
             with self._lock:
-                future = None if force_refresh else self._inflight_3d.pop(normalized, None)
+                if force_refresh:
+                    self._preview_3d_cache.pop(normalized, None)
+                    self._inflight_3d.pop(normalized, None)
+                    uid = self._known_model_uuids.get(normalized)
+                    if uid:
+                        self._obj_cache.pop(uid, None)
+                        self._inflight_obj.pop(uid, None)
+                    future = None
+                else:
+                    future = self._inflight_3d.pop(normalized, None)
                 pad_outlines: list[dict[str, Any]] = []
                 silkscreen_lines: list[float] = []
                 for restyle_flag in (True, False):
@@ -789,7 +803,10 @@ def _run_self_test() -> int:
         background_color="#0f1117",
     )
     api.attach_window(window)
-    webview.start(check_page, window, gui="edgechromium")
+    try:
+        webview.start(check_page, window, gui="edgechromium")
+    finally:
+        api.close()
     if not outcome["ready"]:
         print(f"WebView self-test failed: {outcome['error'] or 'UI did not become ready'}", file=sys.stderr)
         return 1
@@ -818,7 +835,10 @@ def main(argv: list[str] | None = None) -> int:
         text_select=True,
     )
     api.attach_window(window)
-    webview.start(gui="edgechromium")
+    try:
+        webview.start(gui="edgechromium")
+    finally:
+        api.close()
     return 0
 
 

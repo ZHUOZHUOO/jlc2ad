@@ -20,10 +20,13 @@
     queue: [],           // array of normalized C-numbers
     knownMeta: {},       // cid -> { mpn, footprint, has3d, title }
     selectedCid: null,
+    searchSeq: 0,
     previewSeq: 0,
     preview: null,
+    loading2dCid: null,
     loading3dCid: null,
     error3d: null,
+    progressHideTimer: null,
     activeSchUnit: 0,
     hiddenLayers: new Set(),
     panZoom: { x: 0, y: 0, scale: 1, dragging: false, startX: 0, startY: 0, baseX: 0, baseY: 0 },
@@ -69,6 +72,7 @@
 
   function openDrawer(tab) {
     const drawer = $("bottom-drawer");
+    const wasCollapsed = drawer.classList.contains("collapsed");
     drawer.classList.remove("collapsed");
     $("drawer-toggle-btn").textContent = "▾ 收起";
     if (tab) {
@@ -77,6 +81,11 @@
       });
       $("drawer-logs").classList.toggle("active", tab === "logs");
       $("drawer-inventory").classList.toggle("active", tab === "inventory");
+    }
+    if (wasCollapsed) {
+      setTimeout(() => {
+        if (state.viewTab === "model3d") viewer3d.resize();
+      }, 180);
     }
   }
 
@@ -160,17 +169,21 @@
     const bridge = api();
     if (!bridge) return;
 
+    const seq = ++state.searchSeq;
     setLeftTab("search");
     state.search.query = trimmed;
     state.search.page = page;
     $("search-input").value = trimmed;
     $("search-submit").disabled = true;
+    $("page-prev").disabled = true;
+    $("page-next").disabled = true;
     $("search-meta-text").textContent = `正在联网搜索 "${trimmed}"...`;
     $("search-host").textContent = "";
     setStatus(`正在搜索：${trimmed}`);
 
     try {
       const resp = await bridge.search_parts(trimmed, page, state.search.pageSize);
+      if (seq !== state.searchSeq) return;
       if (!resp || !resp.ok) {
         throw new Error((resp && resp.error) || "联网搜索失败");
       }
@@ -196,6 +209,7 @@
         selectAndPreview(state.search.items[0].lcsc);
       }
     } catch (err) {
+      if (seq !== state.searchSeq) return;
       $("search-meta-text").textContent = `搜索失败：${err.message}`;
       $("search-results").innerHTML = `<div class="empty-state"><div class="empty-title">联网搜索失败</div><div class="empty-desc">${escapeHtml(err.message)}</div></div>`;
       $("search-pagination").classList.add("hidden");
@@ -203,7 +217,9 @@
       appendLog(`搜索 "${trimmed}" 失败：${err.message}`, "err");
       openDrawer("logs");
     } finally {
-      $("search-submit").disabled = false;
+      if (seq === state.searchSeq) {
+        $("search-submit").disabled = false;
+      }
     }
   }
 
@@ -356,6 +372,7 @@
     const bridge = api();
     if (!bridge) return;
     state.selectedCid = cid;
+    state.loading2dCid = cid;
     state.loading3dCid = null;
     state.error3d = null;
     renderSearchResults();
@@ -375,6 +392,7 @@
         ? await bridge.preview_part_2d(cid, restyle, include3d, forceRefresh)
         : await bridge.preview_part(cid, include3d, restyle, forceRefresh);
       if (seq !== state.previewSeq) return; // stale request superseded
+      state.loading2dCid = null;
       if (!resp || !resp.ok) {
         throw new Error((resp && resp.error) || "加载预览失败");
       }
@@ -403,12 +421,14 @@
       );
       if (need3d) {
         setStatus(`已加载 ${cid} 原理图与封装，后台正在加载 3D 模型...`);
-        load3dPreview(cid, seq, forceRefresh);
+        // preview_part_2d already invalidated caches and started a fresh 3D preload on forceRefresh.
+        load3dPreview(cid, seq, false);
       } else {
         setStatus(`已加载 ${cid} 预览`);
       }
     } catch (err) {
       if (seq !== state.previewSeq) return;
+      state.loading2dCid = null;
       $("stage-loading").classList.add("hidden");
       state.preview = {
         lcsc: cid,
@@ -609,6 +629,14 @@
     stage.classList.toggle("stage-grid", state.gridOn);
 
     const pv = state.preview;
+    if (state.loading2dCid) {
+      $("stage-empty").classList.add("hidden");
+      $("stage-svg-layer").classList.add("hidden");
+      $("stage-3d-layer").classList.add("hidden");
+      $("layer-bar").classList.add("hidden");
+      $("stage-loading").classList.remove("hidden");
+      return;
+    }
     if (!pv) {
       $("stage-empty").classList.remove("hidden");
       $("stage-svg-layer").classList.add("hidden");
@@ -789,13 +817,14 @@
       return s;
     }
 
-    function link(vsSrc, fsSrc) {
+    function link(vsSrc, fsSrc, attribs = []) {
       const vs = compile(gl.VERTEX_SHADER, vsSrc);
       const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
       if (!vs || !fs) return null;
       const p = gl.createProgram();
       gl.attachShader(p, vs);
       gl.attachShader(p, fs);
+      attribs.forEach((name, idx) => gl.bindAttribLocation(p, idx, name));
       gl.linkProgram(p);
       return gl.getProgramParameter(p, gl.LINK_STATUS) ? p : null;
     }
@@ -804,9 +833,16 @@
       canvas = $("canvas-3d");
       gl = canvas.getContext("webgl", { antialias: true, alpha: true });
       if (gl) {
-        progMesh = link(VS_MESH, FS_MESH);
-        progLine = link(VS_LINE, FS_LINE);
+        progMesh = link(VS_MESH, FS_MESH, ["aPos", "aNorm", "aColor"]);
+        progLine = link(VS_LINE, FS_LINE, ["aPos"]);
         useWebGL = Boolean(progMesh && progLine);
+        if (!useWebGL) {
+          // A canvas bound to a WebGL context cannot return a 2D context; replace it before fallback.
+          const fresh = canvas.cloneNode(false);
+          canvas.replaceWith(fresh);
+          canvas = fresh;
+          gl = null;
+        }
       }
 
       const stage = $("stage-3d-layer");
@@ -1023,6 +1059,7 @@
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.enable(gl.DEPTH_TEST);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
       const { mvp, normMat } = buildMatrices(canvas.width / canvas.height);
 
@@ -1030,25 +1067,27 @@
       gl.useProgram(progLine);
       const uLineMvp = gl.getUniformLocation(progLine, "uMvp");
       const uLineCol = gl.getUniformLocation(progLine, "uColor");
-      const aLinePos = gl.getAttribLocation(progLine, "aPos");
+      const aLinePos = 0;
       gl.uniformMatrix4fv(uLineMvp, false, mvp);
-      gl.enableVertexAttribArray(aLinePos);
 
       if (gridVertCount > 0) {
+        gl.enable(gl.BLEND);
+        gl.enableVertexAttribArray(aLinePos);
         gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
         gl.vertexAttribPointer(aLinePos, 3, gl.FLOAT, false, 0, 0);
         gl.uniform4f(uLineCol, 0.45, 0.55, 0.72, 0.22);
         gl.drawArrays(gl.LINES, 0, gridVertCount);
+        gl.disableVertexAttribArray(aLinePos);
+        gl.disable(gl.BLEND);
       }
 
       // 2) Shaded 3D Mesh
       if (triVertCount > 0) {
+        gl.disable(gl.BLEND);
         gl.useProgram(progMesh);
         gl.uniformMatrix4fv(gl.getUniformLocation(progMesh, "uMvp"), false, mvp);
         gl.uniformMatrix3fv(gl.getUniformLocation(progMesh, "uNormMat"), false, normMat);
-        const aPos = gl.getAttribLocation(progMesh, "aPos");
-        const aNorm = gl.getAttribLocation(progMesh, "aNorm");
-        const aColor = gl.getAttribLocation(progMesh, "aColor");
+        const aPos = 0, aNorm = 1, aColor = 2;
         gl.enableVertexAttribArray(aPos);
         gl.bindBuffer(gl.ARRAY_BUFFER, meshBuf);
         gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
@@ -1061,11 +1100,13 @@
         gl.drawArrays(gl.TRIANGLES, 0, triVertCount);
         gl.disableVertexAttribArray(aColor);
         gl.disableVertexAttribArray(aNorm);
+        gl.disableVertexAttribArray(aPos);
       }
 
       // 3) Footprint Overlay: Copper Pad Outlines + Silkscreen (always visible overlay)
       if (state.pads3dOn && (padVertCount > 0 || silkVertCount > 0)) {
         gl.disable(gl.DEPTH_TEST);
+        gl.enable(gl.BLEND);
         gl.useProgram(progLine);
         gl.uniformMatrix4fv(uLineMvp, false, mvp);
         gl.enableVertexAttribArray(aLinePos);
@@ -1081,6 +1122,8 @@
           gl.uniform4f(uLineCol, 0.99, 0.91, 0.30, 0.92);
           gl.drawArrays(gl.LINES, 0, silkVertCount);
         }
+        gl.disableVertexAttribArray(aLinePos);
+        gl.disable(gl.BLEND);
         gl.enable(gl.DEPTH_TEST);
       }
     }
@@ -1172,6 +1215,10 @@
   async function pollJob(jobId, total, onEvent, onDone) {
     const bridge = api();
     let cursor = 0;
+    if (state.progressHideTimer) {
+      clearTimeout(state.progressHideTimer);
+      state.progressHideTimer = null;
+    }
     $("job-progress-wrap").classList.remove("hidden");
     $("job-progress-fill").style.width = "0%";
     $("job-progress-text").textContent = `0 / ${total}`;
@@ -1192,7 +1239,10 @@
           return;
         }
         setBusy(false);
-        setTimeout(() => $("job-progress-wrap").classList.add("hidden"), 900);
+        state.progressHideTimer = setTimeout(() => {
+          $("job-progress-wrap").classList.add("hidden");
+          state.progressHideTimer = null;
+        }, 900);
         if (job.status === "error") {
           appendLog(`操作异常：${job.error}`, "err");
           setStatus(`操作失败：${job.error}`);
@@ -1201,6 +1251,10 @@
         }
       } catch (err) {
         setBusy(false);
+        if (state.progressHideTimer) {
+          clearTimeout(state.progressHideTimer);
+          state.progressHideTimer = null;
+        }
         $("job-progress-wrap").classList.add("hidden");
         appendLog(`任务轮询失败：${err.message}`, "err");
         setStatus("任务异常");
@@ -1224,7 +1278,16 @@
     appendLog(`开始导入/导出 ${opts.part_ids.length} 颗器件...`, "info");
     setStatus(`正在处理 ${opts.part_ids.length} 颗器件...`);
 
-    const resp = await bridge.start_import(opts);
+    let resp;
+    try {
+      resp = await bridge.start_import(opts);
+    } catch (err) {
+      setBusy(false);
+      const msg = (err && err.message) || String(err) || "未知错误";
+      appendLog(`无法启动导入：${msg}`, "err");
+      setStatus("导入启动失败");
+      return;
+    }
     if (!resp || !resp.ok) {
       setBusy(false);
       appendLog(`无法启动导入：${(resp && resp.error) || "未知错误"}`, "err");
@@ -1279,10 +1342,20 @@
     appendLog(`开始预检队列（共 ${opts.part_ids.length} 颗，只读不写文件）...`, "info");
     setStatus("正在预检队列...");
 
-    const resp = await bridge.start_inspect(opts);
+    let resp;
+    try {
+      resp = await bridge.start_inspect(opts);
+    } catch (err) {
+      setBusy(false);
+      const msg = (err && err.message) || String(err) || "未知错误";
+      appendLog(`无法启动预检：${msg}`, "err");
+      setStatus("预检启动失败");
+      return;
+    }
     if (!resp || !resp.ok) {
       setBusy(false);
       appendLog(`无法启动预检：${(resp && resp.error) || "未知错误"}`, "err");
+      setStatus("预检启动失败");
       return;
     }
     pollJob(
@@ -1320,9 +1393,11 @@
       const out = $("inventory-output");
       out.innerHTML = "";
       let totalSymbols = 0;
+      let totalFootprints = 0;
 
       for (const inv of inventories) {
         totalSymbols += inv.symbol_count || 0;
+        totalFootprints += inv.footprint_count || 0;
         for (const warning of inv.warnings || []) appendLog(`  提示：${warning}`, "warn");
         const header = document.createElement("div");
         header.style.marginBottom = "6px";
@@ -1358,7 +1433,7 @@
       }
       const badge = $("inv-badge");
       badge.classList.remove("hidden");
-      badge.textContent = String(totalSymbols);
+      badge.textContent = String(totalSymbols || totalFootprints);
       openDrawer("inventory");
       setStatus(`目标库读取完成（共 ${inventories.length} 组库）`);
     } catch (err) {
@@ -1405,17 +1480,26 @@
       const bridge = api();
       const raw = $("batch-input").value;
       if (!raw.trim() || !bridge) return;
-      const resp = await bridge.parse_parts(raw);
-      if (!resp || !resp.ok) {
-        appendLog(`编号解析失败：${(resp && resp.error) || "格式无效"}`, "err");
+      try {
+        const resp = await bridge.parse_parts(raw);
+        if (!resp || !resp.ok) {
+          const msg = (resp && resp.error) || "格式无效";
+          appendLog(`编号解析失败：${msg}`, "err");
+          setStatus(`编号解析失败：${msg}`);
+          openDrawer("logs");
+          return;
+        }
+        const added = addManyToQueue(resp.data);
+        $("batch-input").value = "";
+        appendLog(`批量解析 ${resp.data.length} 个编号，新增 ${added} 颗进入队列`, "ok");
+        if (resp.data.length && !state.selectedCid) {
+          selectAndPreview(resp.data[0]);
+        }
+      } catch (err) {
+        const msg = (err && err.message) || String(err) || "未知错误";
+        appendLog(`编号解析失败：${msg}`, "err");
+        setStatus(`编号解析失败：${msg}`);
         openDrawer("logs");
-        return;
-      }
-      const added = addManyToQueue(resp.data);
-      $("batch-input").value = "";
-      appendLog(`批量解析 ${resp.data.length} 个编号，新增 ${added} 颗进入队列`, "ok");
-      if (resp.data.length && !state.selectedCid) {
-        selectAndPreview(resp.data[0]);
       }
     });
 
@@ -1466,9 +1550,24 @@
     $("pv-refresh-btn").addEventListener("click", () => {
       if (state.selectedCid) selectAndPreview(state.selectedCid, true);
     });
-    $("pv-datasheet-btn").addEventListener("click", () => {
+    $("pv-datasheet-btn").addEventListener("click", async () => {
       const url = $("pv-datasheet-btn").dataset.url;
-      if (url && api()) api().open_external_url(url);
+      const bridge = api();
+      if (!url || !bridge) return;
+      try {
+        const resp = await bridge.open_external_url(url);
+        if (!resp || !resp.ok) {
+          const msg = (resp && resp.error) || "无法打开链接";
+          appendLog(`打开数据手册失败：${msg}`, "err");
+          setStatus(`打开数据手册失败：${msg}`);
+          openDrawer("logs");
+        }
+      } catch (err) {
+        const msg = (err && err.message) || String(err) || "未知错误";
+        appendLog(`打开数据手册失败：${msg}`, "err");
+        setStatus(`打开数据手册失败：${msg}`);
+        openDrawer("logs");
+      }
     });
     $("diag-toggle").addEventListener("click", () => {
       const list = $("diag-list");
