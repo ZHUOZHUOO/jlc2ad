@@ -66,6 +66,11 @@ class WorkbenchApi:
         self._preview_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="jlc2ad-pv3d")
         self._step_prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="jlc2ad-step")
 
+    def close(self) -> None:
+        """Cancel pending background prefetches so process exit does not stall."""
+        self._preview_pool.shutdown(wait=False, cancel_futures=True)
+        self._step_prefetch_pool.shutdown(wait=False, cancel_futures=True)
+
     @staticmethod
     def _clone_part(part: FetchedPart) -> FetchedPart:
         return replace(
@@ -325,7 +330,16 @@ class WorkbenchApi:
                         return {"ok": True, "data": cached_3d}
 
             with self._lock:
-                future = None if force_refresh else self._inflight_3d.pop(normalized, None)
+                if force_refresh:
+                    self._preview_3d_cache.pop(normalized, None)
+                    self._inflight_3d.pop(normalized, None)
+                    uid = self._known_model_uuids.get(normalized)
+                    if uid:
+                        self._obj_cache.pop(uid, None)
+                        self._inflight_obj.pop(uid, None)
+                    future = None
+                else:
+                    future = self._inflight_3d.pop(normalized, None)
                 pad_outlines: list[dict[str, Any]] = []
                 silkscreen_lines: list[float] = []
                 for restyle_flag in (True, False):
@@ -673,15 +687,22 @@ class WorkbenchApi:
         try:
             import webview
 
-            current_path = Path(current).expanduser() if current and current.strip() else None
+            raw_current = str(current or "").strip().strip('"')
+            current_path = Path(raw_current).expanduser() if raw_current else None
             initial_dir = ""
             initial_name = ""
             if current_path is not None:
-                if current_path.is_dir():
-                    initial_dir = str(current_path)
-                elif current_path.parent.is_dir():
-                    initial_dir = str(current_path.parent)
-                    initial_name = current_path.name
+                try:
+                    if current_path.is_dir():
+                        initial_dir = str(current_path)
+                    elif current_path.parent.is_dir():
+                        initial_dir = str(current_path.parent)
+                        candidate_name = current_path.name
+                        if candidate_name and not any(ch in '<>:"/\\|?*\x00' for ch in candidate_name):
+                            initial_name = candidate_name
+                except (OSError, ValueError):
+                    initial_dir = ""
+                    initial_name = ""
 
             if kind == "directory":
                 selected = self._window.create_file_dialog(
@@ -704,9 +725,11 @@ class WorkbenchApi:
 
             if kind in ("schlib", "pcblib"):
                 ext = ".SchLib" if kind == "schlib" else ".PcbLib"
-                label = f"Altium {ext} (*{ext})"
-                dialog_type = webview.FileDialog.SAVE if create_new else webview.FileDialog.OPEN
-                default_name = initial_name or (f"Library{ext}" if create_new else "")
+                type_name = "SchLib" if kind == "schlib" else "PcbLib"
+                label = f"Altium {type_name} (*{ext})"
+                create_new_flag = bool(create_new)
+                dialog_type = webview.FileDialog.SAVE if create_new_flag else webview.FileDialog.OPEN
+                default_name = (initial_name or f"Library{ext}") if create_new_flag else ""
                 selected = self._window.create_file_dialog(
                     dialog_type=dialog_type,
                     directory=initial_dir,
@@ -714,7 +737,7 @@ class WorkbenchApi:
                     file_types=(label, "所有文件 (*.*)"),
                 )
                 chosen = _first_path(selected)
-                if chosen and create_new and not chosen.lower().endswith(ext.lower()):
+                if chosen and create_new_flag and not chosen.lower().endswith(ext.lower()):
                     chosen += ext
                 return {"ok": True, "data": chosen}
 
@@ -780,7 +803,10 @@ def _run_self_test() -> int:
         background_color="#0f1117",
     )
     api.attach_window(window)
-    webview.start(check_page, window, gui="edgechromium")
+    try:
+        webview.start(check_page, window, gui="edgechromium")
+    finally:
+        api.close()
     if not outcome["ready"]:
         print(f"WebView self-test failed: {outcome['error'] or 'UI did not become ready'}", file=sys.stderr)
         return 1
@@ -809,7 +835,10 @@ def main(argv: list[str] | None = None) -> int:
         text_select=True,
     )
     api.attach_window(window)
-    webview.start(gui="edgechromium")
+    try:
+        webview.start(gui="edgechromium")
+    finally:
+        api.close()
     return 0
 
 
