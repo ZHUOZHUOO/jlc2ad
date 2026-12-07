@@ -455,3 +455,235 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(final["status"], "done", final)
         self.assertEqual(final["result"]["succeeded_count"], 1)
         self.assertTrue(any("FileHeader" in warning for warning in final["events"][0]["warnings"]))
+
+    def test_gui_bridge_pick_file_validates_filters_and_all_kinds(self):
+        import webview
+        from webview.util import parse_file_type
+
+        from jlc2ad.gui import WorkbenchApi
+
+        calls = []
+        next_result = [None]
+        next_error = [None]
+
+        class ValidatingFakeWindow:
+            def create_file_dialog(
+                self,
+                dialog_type=webview.FileDialog.OPEN,
+                directory="",
+                allow_multiple=False,
+                save_filename="",
+                file_types=(),
+            ):
+                # Enforce the exact pywebview filter parser used by Window.create_file_dialog.
+                for item in file_types:
+                    parse_file_type(item)
+                calls.append({
+                    "dialog_type": dialog_type,
+                    "directory": directory,
+                    "allow_multiple": allow_multiple,
+                    "save_filename": save_filename,
+                    "file_types": tuple(file_types),
+                })
+                if next_error[0] is not None:
+                    err = next_error[0]
+                    next_error[0] = None
+                    raise err
+                return next_result[0]
+
+        bridge = WorkbenchApi()
+        unready = bridge.pick_file("schlib", "", False)
+        self.assertFalse(unready["ok"])
+        self.assertIn("窗口未就绪", unready["error"])
+
+        bridge.attach_window(ValidatingFakeWindow())
+
+        # 1) schlib / pcblib: OPEN and SAVE with filter validation, default filename, suffix completion & cancel.
+        for kind, ext, type_name in (
+            ("schlib", ".SchLib", "SchLib"),
+            ("pcblib", ".PcbLib", "PcbLib"),
+        ):
+            with self.subTest(kind=kind):
+                existing = self.root / f"Existing{ext}"
+                existing.write_bytes(b"")
+
+                # Open existing library
+                next_result[0] = (str(existing),)
+                opened = bridge.pick_file(kind, str(existing), False)
+                self.assertEqual(opened, {"ok": True, "data": str(existing)})
+                self.assertEqual(calls[-1]["dialog_type"], webview.FileDialog.OPEN)
+                self.assertEqual(calls[-1]["directory"], str(self.root))
+                self.assertEqual(calls[-1]["save_filename"], "")
+                self.assertEqual(
+                    calls[-1]["file_types"],
+                    (f"Altium {type_name} (*{ext})", "所有文件 (*.*)"),
+                )
+
+                # Save new library (empty current -> default Library.<ext>, missing suffix gets appended)
+                raw_target = str(self.root / "CreatedLib")
+                next_result[0] = (raw_target,)
+                created = bridge.pick_file(kind, "", True)
+                self.assertEqual(created, {"ok": True, "data": raw_target + ext})
+                self.assertEqual(calls[-1]["dialog_type"], webview.FileDialog.SAVE)
+                self.assertEqual(calls[-1]["directory"], "")
+                self.assertEqual(calls[-1]["save_filename"], f"Library{ext}")
+
+                # Save with existing filename preserves name and avoids double suffix (case-insensitive)
+                lower_target = str(self.root / f"Custom{ext.lower()}")
+                next_result[0] = (lower_target,)
+                created_existing = bridge.pick_file(kind, f'"{existing}"', True)
+                self.assertEqual(created_existing, {"ok": True, "data": lower_target})
+                self.assertEqual(calls[-1]["directory"], str(self.root))
+                self.assertEqual(calls[-1]["save_filename"], existing.name)
+
+                # Cancel returns ok=True, data=None
+                next_result[0] = None
+                cancelled = bridge.pick_file(kind, "", False)
+                self.assertEqual(cancelled, {"ok": True, "data": None})
+
+        # 2) directory: FOLDER dialog
+        sub_dir = self.root / "out_folder"
+        sub_dir.mkdir()
+        next_result[0] = (str(sub_dir),)
+        picked_dir = bridge.pick_file("directory", str(sub_dir), False)
+        self.assertEqual(picked_dir, {"ok": True, "data": str(sub_dir)})
+        self.assertEqual(calls[-1]["dialog_type"], webview.FileDialog.FOLDER)
+        self.assertEqual(calls[-1]["directory"], str(sub_dir))
+
+        next_result[0] = None
+        self.assertEqual(bridge.pick_file("directory", "", False), {"ok": True, "data": None})
+
+        # 3) parts_file: OPEN dialog + deduplicated part parsing
+        parts_txt = self.root / "bom.txt"
+        parts_txt.write_text("c14663, C6186, C14663\n", encoding="utf-8")
+        next_result[0] = (str(parts_txt),)
+        picked_parts = bridge.pick_file("parts_file", str(self.root), False)
+        self.assertEqual(
+            picked_parts,
+            {"ok": True, "data": {"path": str(parts_txt), "parts": ["C14663", "C6186"]}},
+        )
+        self.assertEqual(calls[-1]["dialog_type"], webview.FileDialog.OPEN)
+        self.assertEqual(calls[-1]["file_types"], ("器件清单 (*.txt;*.json)", "所有文件 (*.*)"))
+
+        next_result[0] = None
+        self.assertEqual(bridge.pick_file("parts_file", "", False), {"ok": True, "data": None})
+
+        # 4) Invalid path syntax in current falls back cleanly instead of breaking dialog invocation
+        next_result[0] = (str(self.root / "Recovered.SchLib"),)
+        recovered = bridge.pick_file("schlib", "C:\\bad*dir\\file.SchLib", False)
+        self.assertEqual(recovered, {"ok": True, "data": str(self.root / "Recovered.SchLib")})
+        self.assertEqual(calls[-1]["directory"], "")
+
+        next_result[0] = (str(self.root / "SafeNew.SchLib"),)
+        safe_new = bridge.pick_file("schlib", str(self.root / "bad*name?.SchLib"), True)
+        self.assertEqual(safe_new, {"ok": True, "data": str(self.root / "SafeNew.SchLib")})
+        self.assertEqual(calls[-1]["directory"], str(self.root))
+        self.assertEqual(calls[-1]["save_filename"], "Library.SchLib")
+
+        # 5) Unsupported kind and underlying dialog error surface ok=False with error text
+        bad_kind = bridge.pick_file("unknown_kind", "", False)
+        self.assertFalse(bad_kind["ok"])
+        self.assertIn("unknown_kind", bad_kind["error"])
+
+        next_error[0] = RuntimeError("dialog boom")
+        failed = bridge.pick_file("schlib", "", False)
+        self.assertEqual(failed, {"ok": False, "error": "dialog boom"})
+
+    def test_gui_webview_picker_surfaces_errors_and_applies_selection(self):
+        script = r"""
+import sys, time
+import webview
+from jlc2ad.gui import WorkbenchApi, _web_dir
+
+api = WorkbenchApi()
+result = {"ok": False, "error": None}
+
+def inspect_ui(window):
+    try:
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if window.evaluate_js("Boolean(window.__jlc2adReady)"):
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("UI did not become ready")
+
+        window.evaluate_js(r'''
+            (() => {
+              window.__pickCalls = [];
+              window.__changeEvents = 0;
+              document.getElementById("path-schlib").addEventListener("change", () => {
+                window.__changeEvents += 1;
+              });
+              window.pywebview.api.pick_file = async (kind, current, createNew) => {
+                window.__pickCalls.push({ kind, current, createNew });
+                if (kind === "schlib" && !createNew) {
+                  return { ok: true, data: "C:\\demo\\Picked.SchLib" };
+                }
+                if (kind === "pcblib" && createNew) {
+                  return { ok: false, error: "模拟选择器错误" };
+                }
+                throw new Error("模拟桥接异常");
+              };
+            })();
+        ''')
+
+        # 1) Successful pick populates input, emits change, keeps drawer collapsed.
+        window.evaluate_js('''document.querySelector('button[data-pick="schlib"][data-new="false"]').click()''')
+        time.sleep(0.15)
+        sch_val = window.evaluate_js('document.getElementById("path-schlib").value')
+        chg_cnt = window.evaluate_js('window.__changeEvents')
+        collapsed_after_ok = window.evaluate_js('document.getElementById("bottom-drawer").classList.contains("collapsed")')
+        assert sch_val == "C:\\demo\\Picked.SchLib", repr(sch_val)
+        assert chg_cnt == 1, chg_cnt
+        assert collapsed_after_ok is True, collapsed_after_ok
+
+        # 2) ok=False response surfaces in logs, status line, and expands bottom drawer.
+        window.evaluate_js('''document.querySelector('button[data-pick="pcblib"][data-new="true"]').click()''')
+        time.sleep(0.15)
+        collapsed_after_err = window.evaluate_js('document.getElementById("bottom-drawer").classList.contains("collapsed")')
+        status_err = window.evaluate_js('document.getElementById("status-line").textContent')
+        logs_err = window.evaluate_js('document.getElementById("log-output").textContent')
+        assert collapsed_after_err is False, collapsed_after_err
+        assert "模拟选择器错误" in status_err, repr(status_err)
+        assert "模拟选择器错误" in logs_err, repr(logs_err)
+
+        # 3) Rejected promise also surfaces cleanly instead of failing silently.
+        window.evaluate_js('''document.querySelector('button[data-pick="schlib"][data-new="true"]').click()''')
+        time.sleep(0.15)
+        status_rej = window.evaluate_js('document.getElementById("status-line").textContent')
+        logs_rej = window.evaluate_js('document.getElementById("log-output").textContent')
+        assert "模拟桥接异常" in status_rej, repr(status_rej)
+        assert "模拟桥接异常" in logs_rej, repr(logs_rej)
+
+        result["ok"] = True
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        window.destroy()
+
+window = webview.create_window(
+    "jlc2ad-picker-ui-test",
+    url=str(_web_dir() / "index.html"),
+    js_api=api,
+    width=1280,
+    height=800,
+    hidden=True,
+    background_color="#0f1117",
+)
+api.attach_window(window)
+webview.start(inspect_ui, window, gui="edgechromium")
+if not result["ok"]:
+    print(result["error"], file=sys.stderr)
+    raise SystemExit(1)
+"""
+        process = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)

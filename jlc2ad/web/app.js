@@ -1421,17 +1421,32 @@
 
     $("batch-file-btn").addEventListener("click", async () => {
       const bridge = api();
-      if (!bridge) return;
-      const resp = await bridge.pick_file("parts_file", "", false);
-      if (!resp || !resp.ok) {
-        appendLog(`读取清单失败：${(resp && resp.error) || "未知错误"}`, "err");
+      if (!bridge) {
+        const msg = "桌面窗口桥接未就绪，无法打开文件选择框";
+        appendLog(msg, "err");
+        setStatus(msg);
         openDrawer("logs");
         return;
       }
-      if (resp.data && resp.data.parts) {
-        const added = addManyToQueue(resp.data.parts);
-        appendLog(`从 ${resp.data.path} 导入 ${resp.data.parts.length} 个编号（新增 ${added} 颗）`, "ok");
-        setLeftTab("queue");
+      try {
+        const resp = await bridge.pick_file("parts_file", "", false);
+        if (!resp || !resp.ok) {
+          const msg = (resp && resp.error) || "未知错误";
+          appendLog(`读取清单失败：${msg}`, "err");
+          setStatus(`读取清单失败：${msg}`);
+          openDrawer("logs");
+          return;
+        }
+        if (resp.data && resp.data.parts) {
+          const added = addManyToQueue(resp.data.parts);
+          appendLog(`从 ${resp.data.path} 导入 ${resp.data.parts.length} 个编号（新增 ${added} 颗）`, "ok");
+          setLeftTab("queue");
+        }
+      } catch (err) {
+        const msg = (err && err.message) || String(err) || "未知错误";
+        appendLog(`读取清单失败：${msg}`, "err");
+        setStatus(`读取清单失败：${msg}`);
+        openDrawer("logs");
       }
     });
 
@@ -1535,14 +1550,42 @@
     document.querySelectorAll("[data-pick]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const bridge = api();
-        if (!bridge) return;
+        if (!bridge) {
+          const msg = "桌面窗口桥接未就绪，无法打开文件选择框";
+          appendLog(msg, "err");
+          setStatus(msg);
+          openDrawer("logs");
+          return;
+        }
         const kind = btn.dataset.pick;
         const targetId = btn.dataset.target || (kind === "schlib" ? "path-schlib" : "path-pcblib");
         const input = $(targetId);
+        if (!input) {
+          const msg = `未找到目标输入框：${targetId}`;
+          appendLog(msg, "err");
+          setStatus("打开文件选择框失败");
+          openDrawer("logs");
+          return;
+        }
         const createNew = btn.dataset.new === "true";
-        const resp = await bridge.pick_file(kind, input.value, createNew);
-        if (resp && resp.ok && resp.data) {
-          input.value = resp.data;
+        try {
+          const resp = await bridge.pick_file(kind, input.value, createNew);
+          if (!resp || !resp.ok) {
+            const msg = (resp && resp.error) || "未知错误";
+            appendLog(`选择路径失败：${msg}`, "err");
+            setStatus(`选择路径失败：${msg}`);
+            openDrawer("logs");
+            return;
+          }
+          if (resp.data) {
+            input.value = resp.data;
+            input.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+        } catch (err) {
+          const msg = (err && err.message) || String(err) || "未知错误";
+          appendLog(`选择路径失败：${msg}`, "err");
+          setStatus(`选择路径失败：${msg}`);
+          openDrawer("logs");
         }
       });
     });

@@ -673,15 +673,22 @@ class WorkbenchApi:
         try:
             import webview
 
-            current_path = Path(current).expanduser() if current and current.strip() else None
+            raw_current = str(current or "").strip().strip('"')
+            current_path = Path(raw_current).expanduser() if raw_current else None
             initial_dir = ""
             initial_name = ""
             if current_path is not None:
-                if current_path.is_dir():
-                    initial_dir = str(current_path)
-                elif current_path.parent.is_dir():
-                    initial_dir = str(current_path.parent)
-                    initial_name = current_path.name
+                try:
+                    if current_path.is_dir():
+                        initial_dir = str(current_path)
+                    elif current_path.parent.is_dir():
+                        initial_dir = str(current_path.parent)
+                        candidate_name = current_path.name
+                        if candidate_name and not any(ch in '<>:"/\\|?*\x00' for ch in candidate_name):
+                            initial_name = candidate_name
+                except (OSError, ValueError):
+                    initial_dir = ""
+                    initial_name = ""
 
             if kind == "directory":
                 selected = self._window.create_file_dialog(
@@ -704,9 +711,11 @@ class WorkbenchApi:
 
             if kind in ("schlib", "pcblib"):
                 ext = ".SchLib" if kind == "schlib" else ".PcbLib"
-                label = f"Altium {ext} (*{ext})"
-                dialog_type = webview.FileDialog.SAVE if create_new else webview.FileDialog.OPEN
-                default_name = initial_name or (f"Library{ext}" if create_new else "")
+                type_name = "SchLib" if kind == "schlib" else "PcbLib"
+                label = f"Altium {type_name} (*{ext})"
+                create_new_flag = bool(create_new)
+                dialog_type = webview.FileDialog.SAVE if create_new_flag else webview.FileDialog.OPEN
+                default_name = (initial_name or f"Library{ext}") if create_new_flag else ""
                 selected = self._window.create_file_dialog(
                     dialog_type=dialog_type,
                     directory=initial_dir,
@@ -714,7 +723,7 @@ class WorkbenchApi:
                     file_types=(label, "所有文件 (*.*)"),
                 )
                 chosen = _first_path(selected)
-                if chosen and create_new and not chosen.lower().endswith(ext.lower()):
+                if chosen and create_new_flag and not chosen.lower().endswith(ext.lower()):
                     chosen += ext
                 return {"ok": True, "data": chosen}
 
