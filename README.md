@@ -136,7 +136,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m jlc2ad.gui --self-test
 ```
 
-测试套件包含 134 项离线回归与集成用例，基于 12 颗真实器件快照并通过 OpenCASCADE 在系统临时目录生成测试 STEP，完整覆盖搜索、预览、精确无损与非铜层曲面逼近、双节点竞速、封装叠加、历史 `.PcbLib` OLE 无损合并、已有 `.SchLib` 重复字段兼容开关、原生 `.LibPkg` 发现与 `.IntLib` 编译、合并事务、CLI 与 WebView2 自检。
+测试套件包含 143 项离线回归与集成用例，基于 12 颗真实器件快照并通过 OpenCASCADE 在系统临时目录生成测试 STEP，完整覆盖搜索、预览、精确无损与非铜层曲面逼近、双节点竞速、封装叠加、历史 `.PcbLib` OLE 无损合并、已有 `.SchLib` 重复字段兼容开关、原生 `.LibPkg` 发现与 `.IntLib` 编译、合并事务、CLI 与 WebView2 自检。
 
 ### 自行构建 Windows 便携 EXE
 
