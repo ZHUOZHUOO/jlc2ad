@@ -11,6 +11,7 @@ import hashlib
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import stat
 import struct
 import tempfile
 import time
@@ -110,6 +111,13 @@ def _pack_short_string(text: str, warnings: list[str], *, context: str) -> bytes
     return struct.pack("<IB", len(raw) + 1, len(raw)) + raw
 
 
+def _logical_path(path: Path | str) -> Path:
+    """Return an absolute normalized path without resolving subst/junction/symlink targets."""
+    raw = str(path).strip().strip('"').strip("'")
+    candidate = Path(raw).expanduser()
+    return Path(os.path.abspath(candidate))
+
+
 def _canonical_path(path: Path | str) -> Path:
     raw = str(path).strip().strip('"').strip("'")
     candidate = Path(raw).expanduser()
@@ -131,6 +139,11 @@ def _is_absolute_doc_path(raw: str) -> bool:
 
 
 def _decode_ini_text(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
     for encoding in ("utf-8-sig", "gb18030", "cp1252"):
         try:
             return raw.decode(encoding)
@@ -161,14 +174,14 @@ def _resolve_document_path(libpkg_dir: Path, raw_path: str) -> tuple[Path, bool,
     if not _is_absolute_doc_path(cleaned):
         rel_parts = [part for part in cleaned.replace("\\", "/").split("/") if part]
         candidate = (libpkg_dir.joinpath(*rel_parts) if rel_parts else libpkg_dir)
-        resolved = _canonical_path(candidate)
+        resolved = _logical_path(candidate)
         return resolved, resolved.is_file(), False
 
     # Absolute path: accept directly when it exists on this machine.
     direct = Path(cleaned)
     try:
         if direct.is_file():
-            return _canonical_path(direct), True, False
+            return _logical_path(direct), True, False
     except OSError:
         pass
 
@@ -186,7 +199,7 @@ def _resolve_document_path(libpkg_dir: Path, raw_path: str) -> tuple[Path, bool,
         candidate = libpkg_dir.joinpath(*suffix)
         try:
             if candidate.is_file():
-                return _canonical_path(candidate), True, True
+                return _logical_path(candidate), True, True
         except OSError:
             continue
 
@@ -204,7 +217,7 @@ def _resolve_output_intlib_path(libpkg_path: Path, raw_output_path: str) -> Path
     else:
         rel_parts = [part for part in cleaned.replace("\\", "/").split("/") if part]
         output_dir = libpkg_dir.joinpath(*rel_parts) if rel_parts else libpkg_dir
-    return _canonical_path(output_dir / f"{stem}.IntLib")
+    return _logical_path(output_dir / f"{stem}.IntLib")
 
 
 def _classify_doc_kind(path: Path) -> str:
@@ -218,12 +231,18 @@ def _classify_doc_kind(path: Path) -> str:
 
 def parse_libpkg(libpkg_path: Path | str) -> LibPkgInfo:
     """Parse an Altium .LibPkg INI file and inspect its source/output status."""
-    pkg = _canonical_path(libpkg_path)
+    pkg = _logical_path(libpkg_path)
     if not pkg.is_file():
         raise FileNotFoundError(f"LibPkg not found: {pkg}")
 
     text = _decode_ini_text(pkg.read_bytes())
-    cfg = configparser.ConfigParser(interpolation=None, strict=False)
+    cfg = configparser.ConfigParser(
+        interpolation=None,
+        strict=False,
+        delimiters=("=",),
+        comment_prefixes=(";",),
+        allow_no_value=True,
+    )
     cfg.optionxform = str  # preserve original casing
     cfg.read_string(text)
 
@@ -318,7 +337,7 @@ def discover_libpkg(
     for raw in target_paths:
         if raw is None or not str(raw).strip():
             continue
-        candidate = _canonical_path(raw)
+        candidate = _logical_path(raw)
         if candidate.is_dir():
             search_roots.append(candidate)
             for default_name in ("jlc2ad.SchLib", "jlc2ad.PcbLib"):
@@ -342,7 +361,7 @@ def discover_libpkg(
                     with os.scandir(current) as entries:
                         for entry in entries:
                             if entry.is_file() and entry.name.casefold().endswith(".libpkg"):
-                                pkg_path = _canonical_path(entry.path)
+                                pkg_path = _logical_path(entry.path)
                                 pkg_key = _norm_path_key(pkg_path)
                                 prev = candidate_depth.get(pkg_key)
                                 if prev is None or depth < prev[0]:
@@ -1101,6 +1120,27 @@ def _is_windows_lock_error(exc: OSError) -> bool:
     return getattr(exc, "winerror", None) in _WINDOWS_LOCK_ERRORS
 
 
+def _is_file_readonly(path: Path) -> bool:
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs and (attrs & getattr(stat, "FILE_ATTRIBUTE_READONLY", 0x1)):
+        return True
+    return not bool(st.st_mode & stat.S_IWRITE)
+
+
+def _readonly_error(target: Path) -> PermissionError:
+    return PermissionError(
+        f"Cannot replace {target}: target .IntLib has the Read-Only attribute "
+        "(FILE_ATTRIBUTE_READONLY, e.g. from SVN/Git/Perforce checkout or folder settings). "
+        "Clear the Read-Only attribute (e.g. 'attrib -R') and retry compilation."
+    )
+
+
 def _files_identical(path_a: Path, path_b: Path) -> bool:
     try:
         stat_a = path_a.stat()
@@ -1124,23 +1164,35 @@ def _reload_locked_intlib(
     enabled: bool,
     expected_components: int,
     min_output_mtime_ns: int | None = None,
+    lockers: list[altium_reload_api.LockingProcess] | None = None,
+    inspect_error: OSError | None = None,
 ) -> altium_reload_api.AltiumReloadResult:
     winerr = getattr(lock_error, "winerror", None)
     code = f" (WinError {winerr})" if winerr is not None else ""
-    try:
-        lockers = altium_reload_api.find_locking_processes(target)
+    if lockers is None and inspect_error is None:
+        try:
+            lockers = altium_reload_api.find_locking_processes(target)
+        except OSError as exc:
+            lockers = []
+            inspect_error = exc
+    if inspect_error is not None:
+        lockers = []
+        locker_names = f"inspection failed: {inspect_error}"
+    else:
+        assert lockers is not None
         locker_names = ", ".join(
             f"{process.exe_path.name if process.exe_path else process.app_name or 'unknown process'} "
             f"(PID {process.pid})" for process in lockers
         ) or "none identified"
-    except OSError as exc:
-        lockers = []
-        locker_names = f"inspection failed: {exc}"
 
     context = (
         f"Cannot replace {target}: access was denied (file may be locked by another process){code}. "
         f"Locking processes: {locker_names}."
     )
+    relocated_sources = [doc for doc in info.relocated_documents if doc.kind in ("schlib", "pcblib")]
+    altium_lockers = [process for process in lockers if process.is_altium]
+    unique_altium_pids = {process.pid for process in altium_lockers}
+
     if not enabled:
         reason = "Altium Designer live reload is disabled. Enable --altium-reload or the workbench option."
     elif _norm_path_key(target) != _norm_path_key(info.output_intlib_path):
@@ -1148,19 +1200,30 @@ def _reload_locked_intlib(
             f"Altium live reload requires the .LibPkg default output ({info.output_intlib_path}). "
             "Remove the custom --output."
         )
-    elif info.relocated_documents:
+    elif relocated_sources:
         reason = "The .LibPkg has stale relocated document paths. Fix the paths in Altium Designer."
-    elif any(not process.is_altium or process.exe_path is None for process in lockers):
-        reason = "Altium live reload requires every locking process to be an identified Altium Designer instance."
-    elif not lockers:
-        reason = "Could not resolve a running Altium Designer executable (X2.exe or DXP.exe)."
-    elif len({process.pid for process in lockers}) > 1:
+    elif not altium_lockers:
+        if lockers:
+            reason = (
+                "Altium live reload requires an identified Altium Designer instance; "
+                "the file is locked by non-Altium process(es)."
+            )
+        else:
+            reason = "Could not resolve a running Altium Designer executable (X2.exe or DXP.exe)."
+    elif len(unique_altium_pids) > 1:
         reason = (
             "Multiple Altium Designer instances are locking the .IntLib. "
             "Close extra Altium Designer instances so only one locks the library and retry."
         )
+    elif any(process.elevation_mismatch for process in altium_lockers):
+        reason = (
+            "Altium Designer is running with a different elevation level (Administrator vs standard user; "
+            "UAC/UIPI blocks script IPC). Run jlc2ad with the same privilege level as Altium Designer and retry."
+        )
+    elif any(process.exe_path is None for process in altium_lockers):
+        reason = "Could not resolve a running Altium Designer executable (X2.exe or DXP.exe)."
     else:
-        exe_path = lockers[0].exe_path
+        exe_path = altium_lockers[0].exe_path
         assert exe_path is not None
         try:
             return altium_reload_api.compile_and_reload_in_altium(
@@ -1194,6 +1257,8 @@ def _publish_intlib(
     reload_result = None
 
     with _publish_locks([target]):
+        if target.exists() and _is_file_readonly(target):
+            raise _readonly_error(target)
         target.parent.mkdir(parents=True, exist_ok=True)
         pending = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.jlc2adtmp")
         try:
@@ -1205,15 +1270,51 @@ def _publish_intlib(
             except OSError as exc:
                 if not _is_windows_lock_error(exc):
                     raise
-                pending.unlink(missing_ok=True)
-                reload_result = _reload_locked_intlib(
-                    target,
-                    info,
-                    exc,
-                    enabled=altium_reload,
-                    expected_components=expected_components,
-                    min_output_mtime_ns=min_output_mtime_ns,
-                )
+                if not target.exists():
+                    winerr = getattr(exc, "winerror", None)
+                    code = f" (WinError {winerr})" if winerr is not None else ""
+                    raise PermissionError(
+                        f"Cannot write {target}: directory permission denied{code}. "
+                        f"Check write permissions on {target.parent} and retry."
+                    ) from exc
+                if _is_file_readonly(target):
+                    raise _readonly_error(target) from exc
+
+                try:
+                    lockers: list[altium_reload_api.LockingProcess] | None = (
+                        altium_reload_api.find_locking_processes(target)
+                    )
+                    inspect_error: OSError | None = None
+                except OSError as inspect_exc:
+                    lockers = []
+                    inspect_error = inspect_exc
+
+                last_exc = exc
+                replaced = False
+                if not any(process.is_altium for process in lockers):
+                    for _ in range(2):
+                        time.sleep(0.15)
+                        try:
+                            os.replace(pending, target)
+                            replaced = True
+                            break
+                        except OSError as retry_exc:
+                            if not _is_windows_lock_error(retry_exc):
+                                raise
+                            last_exc = retry_exc
+
+                if not replaced:
+                    pending.unlink(missing_ok=True)
+                    reload_result = _reload_locked_intlib(
+                        target,
+                        info,
+                        last_exc,
+                        enabled=altium_reload,
+                        expected_components=expected_components,
+                        min_output_mtime_ns=min_output_mtime_ns,
+                        lockers=lockers,
+                        inspect_error=inspect_error,
+                    )
         except BaseException:
             if backup_path is not None and _files_identical(target, backup_path):
                 backup_path.unlink(missing_ok=True)
@@ -1235,7 +1336,7 @@ def compile_intlib(
     """Compile a native .IntLib, delegating an Altium-held output lock when enabled."""
     started = time.perf_counter()
     info = parse_libpkg(libpkg_path)
-    target_path = _canonical_path(output_path) if output_path is not None else Path(info.output_intlib_path)
+    target_path = _logical_path(output_path) if output_path is not None else Path(info.output_intlib_path)
 
     warnings: list[str] = []
     for doc in info.relocated_documents:
@@ -1364,9 +1465,18 @@ def compile_intlib(
             min_output_mtime_ns=min_output_mtime_ns,
         )
         output_size = reload_result.output_size_bytes if reload_result else target_path.stat().st_size
+        if reload_result and reload_result.closed is False:
+            warnings.append(
+                "Altium compiled and refreshed the library, but could not close the temporarily opened .LibPkg."
+            )
         if reload_result and reload_result.restored is False:
             warnings.append(
                 "Altium compiled and refreshed the library, but could not restore the previously focused project."
+            )
+        if reload_result and reload_result.reopened_docs > 0:
+            warnings.append(
+                f"Altium temporarily closed and reopened {reload_result.reopened_docs} unmodified open source "
+                "library document(s) so the updated disk files were compiled."
             )
 
     if missing_footprints:

@@ -343,7 +343,7 @@ class CommandLine(unittest.TestCase):
         self.assertEqual((status, err), (0, ""))
         for command in ("search", "import", "inspect", "list"):
             self.assertIn(command, out)
-        self.assertEqual(self._run("--version"), (0, "jlc2ad 1.3.0\n", ""))
+        self.assertEqual(self._run("--version"), (0, "jlc2ad 1.3.1\n", ""))
 
     def test_search_command_human_json_and_errors(self):
         from jlc2ad.models import SearchItem, SearchResult
@@ -1322,6 +1322,118 @@ if not result["ok"]:
             failed_detect = bridge.detect_libpkg({"schlib": str(sch)})
         self.assertEqual(failed_detect, {"ok": False, "error": "scan failed", "packages": []})
 
+    def test_gui_bridge_cleans_quoted_paths_skips_incomplete_unc_and_classifies_compile_errors(self):
+        from jlc2ad.gui import WorkbenchApi
+
+        bridge = WorkbenchApi()
+        self.addCleanup(bridge.close)
+
+        # 1) Quoted paths (e.g. Windows "Copy as path") work seamlessly across import, list, and detect_libpkg.
+        quoted_dir = self.root / "Quoted Lib Dir"
+        quoted_dir.mkdir()
+        sch = quoted_dir / "Quoted.SchLib"
+        pcb = quoted_dir / "Quoted.PcbLib"
+        pkg = self._write_libpkg(quoted_dir / "Quoted.LibPkg", ["Quoted.SchLib", "Quoted.PcbLib"])
+
+        with patch("jlc2ad.fetch.fetch_part", self._fetch):
+            imp = self._await_gui_job(
+                bridge,
+                bridge.start_import({
+                    "part_ids": ["C14663"],
+                    "mode": "library",
+                    "schlib_path": f'  "{sch}"  ',
+                    "pcblib_path": f" '{pcb}' ",
+                    "embed_3d": False,
+                }),
+            )
+        self.assertEqual(imp["status"], "done", imp)
+        self.assertTrue(sch.is_file() and pcb.is_file())
+
+        listed = bridge.list_targets({
+            "mode": "library",
+            "schlib_path": f'"{sch}"',
+            "pcblib_path": f"'{pcb}'",
+        })
+        self.assertTrue(listed["ok"], listed)
+        self.assertEqual(listed["data"][0]["symbol_count"], 1)
+        self.assertEqual(listed["data"][0]["footprint_count"], 1)
+
+        dir_listed = bridge.list_targets({
+            "mode": "directory",
+            "out_dir": f'"{quoted_dir}"',
+            "per_part": False,
+        })
+        self.assertFalse(dir_listed["ok"])
+        self.assertIn("未找到 jlc2ad.SchLib", dir_listed["error"])
+
+        detected = bridge.detect_libpkg({"schlib": f'"{sch}"', "pcblib": f"'{pcb}'"})
+        self.assertTrue(detected["ok"], detected)
+        self.assertEqual(len(detected["packages"]), 1)
+
+        # 2) Incomplete UNC prefixes skip discover_libpkg to avoid SMB stalls while typing.
+        with patch("jlc2ad.gui.discover_libpkg", return_value=[]) as discover_mock:
+            for unc in (r"\\", r"\\fileserver", r"\\fileserver\\", "//nas", '"\\\\fileserver"'):
+                with self.subTest(unc=unc):
+                    resp = bridge.detect_libpkg({"schlib": unc})
+                    self.assertEqual(resp, {"ok": True, "packages": []})
+            discover_mock.assert_not_called()
+
+            # Complete UNC path (server + share) is still forwarded normally.
+            full_unc = r"\\fileserver\share\Lib.SchLib"
+            resp_full = bridge.detect_libpkg({"schlib": full_unc})
+            self.assertEqual(resp_full, {"ok": True, "packages": []})
+            discover_mock.assert_called_once_with([full_unc])
+
+        # 3) Specific Chinese compile error classifications with newline separation.
+        cases = (
+            (
+                PermissionError("Cannot replace: Altium live reload failed: Altium script reported ERR|dirty_source_doc|C:\\Lib.SchLib"),
+                "未保存修改",
+                "ERR|dirty_source_doc",
+            ),
+            (
+                PermissionError("Cannot replace Demo.IntLib: target .IntLib has the Read-Only attribute (FILE_ATTRIBUTE_READONLY)"),
+                "只读（Read-Only）",
+                "FILE_ATTRIBUTE_READONLY",
+            ),
+            (
+                PermissionError("Cannot replace Demo.IntLib: Altium Designer is running with a different elevation level (UAC/UIPI blocks script IPC)"),
+                "运行权限不一致",
+                "UAC/UIPI",
+            ),
+            (
+                PermissionError("Cannot replace Demo.IntLib: Altium live reload failed: Timed out waiting for Altium"),
+                "热重编与刷新超时",
+                "Timed out",
+            ),
+            (
+                PermissionError("Cannot replace Demo.IntLib: Multiple Altium Designer instances are locking the .IntLib."),
+                "多个 Altium Designer 实例",
+                "Multiple Altium Designer instances",
+            ),
+            (
+                PermissionError("Cannot replace Demo.IntLib: The .LibPkg has stale relocated document paths."),
+                "重定位源库路径",
+                "stale relocated",
+            ),
+            (
+                PermissionError("Cannot write Demo.IntLib: directory permission denied (WinError 5)."),
+                "目录写入权限不足",
+                "directory permission denied",
+            ),
+        )
+        for exc, expected_zh, expected_detail in cases:
+            with self.subTest(expected_zh=expected_zh):
+                with patch("jlc2ad.gui.compile_intlib", side_effect=exc):
+                    job = self._await_gui_job(
+                        bridge,
+                        bridge.start_compile_intlib({"libpkg_path": f'"{pkg}"', "altium_reload": True}),
+                    )
+                self.assertEqual(job["status"], "error", job)
+                self.assertIn(expected_zh, job["error"])
+                self.assertIn(expected_detail, job["error"])
+                self.assertIn("\n", job["error"])
+
     def test_gui_webview_libpkg_detect_and_compile_flow(self):
         from jlc2ad.library import import_parts
 
@@ -1620,7 +1732,7 @@ def inspect_ui(window):
         window.evaluate_js(r'''
             (() => {
               window.__compileCalls = 0;
-              window.pywebview.api.get_app_info = async () => ({ ok: true, data: { name: "jlc2ad", version: "1.3.0" } });
+              window.pywebview.api.get_app_info = async () => ({ ok: true, data: { name: "jlc2ad", version: "1.3.1" } });
               window.pywebview.api.detect_libpkg = async () => ({
                 ok: true,
                 packages: [{

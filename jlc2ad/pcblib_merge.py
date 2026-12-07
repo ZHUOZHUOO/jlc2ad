@@ -207,6 +207,8 @@ def _parse_toc_lines(toc_data: bytes) -> tuple[list[bytes], bool, bool, bool, by
     if not toc_data:
         return [], True, True, False, b""
     if len(toc_data) < 4:
+        if all(byte == 0 for byte in toc_data):
+            return [], True, True, False, b""
         raise ValueError("Invalid PcbLib ComponentParamsTOC/Data stream")
     offset = 0
     lines: list[bytes] = []
@@ -222,14 +224,14 @@ def _parse_toc_lines(toc_data: bytes) -> tuple[list[bytes], bool, bool, bool, by
         chunk_had_nul = body.endswith(b"\x00")
         if chunk_had_nul:
             body = body[:-1]
-        chunk_ended_crlf = body.endswith(b"\r\n")
+        chunk_ended_crlf = body.endswith((b"\r\n", b"\n"))
         if chunk_count == 0:
             ended_crlf = chunk_ended_crlf
             had_nul = chunk_had_nul
         else:
             ended_crlf = ended_crlf or chunk_ended_crlf
             had_nul = had_nul or chunk_had_nul
-        lines.extend(line for line in body.split(b"\r\n") if line)
+        lines.extend(line for line in body.splitlines() if line)
         chunk_count += 1
         offset = end
     return lines, ended_crlf, had_nul, chunk_count > 1, toc_data[offset:]
@@ -296,9 +298,14 @@ def _resolve_existing_storage(
             exact = footprint_roots.get(entry.ole_key.casefold())
             if exact is not None:
                 return exact
+    claimed_ole_keys = {entry.ole_key.casefold(): entry.full_name.casefold() for entry in section_keys}
     sanitized = _sanitize_ole_name(footprint_name)
     for candidate in (footprint_name, sanitized, _sanitize_ole_name(footprint_name[:31])):
-        exact = footprint_roots.get(candidate.casefold())
+        cand_fold = candidate.casefold()
+        owner = claimed_ole_keys.get(cand_fold)
+        if owner is not None and owner != target:
+            continue
+        exact = footprint_roots.get(cand_fold)
         if exact is not None:
             return exact
     return None

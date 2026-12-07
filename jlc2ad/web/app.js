@@ -264,6 +264,13 @@
     compileBtn.disabled = state.busy;
   }
 
+  function isIncompleteUncPath(raw) {
+    const cleaned = String(raw || "").trim().replace(/^["']+|["']+$/g, "").trim();
+    if (!/^(?:\\\\|\/\/)/.test(cleaned)) return false;
+    const parts = cleaned.replace(/^[/\\]+/, "").split(/[/\\]+/).filter(Boolean);
+    return parts.length < 2;
+  }
+
   function scheduleLibPkgDetect(immediate = false) {
     if (state.libpkgDebounceTimer) {
       clearTimeout(state.libpkgDebounceTimer);
@@ -275,7 +282,7 @@
       state.libpkgDebounceTimer = setTimeout(() => {
         state.libpkgDebounceTimer = null;
         runDetectLibPkg();
-      }, 250);
+      }, 450);
     }
   }
 
@@ -286,8 +293,10 @@
       renderLibPkgCard();
       return;
     }
-    const schlib = ($("path-schlib").value || "").trim();
-    const pcblib = ($("path-pcblib").value || "").trim();
+    const rawSch = ($("path-schlib").value || "").trim();
+    const rawPcb = ($("path-pcblib").value || "").trim();
+    const schlib = isIncompleteUncPath(rawSch) ? "" : rawSch;
+    const pcblib = isIncompleteUncPath(rawPcb) ? "" : rawPcb;
     if (!schlib && !pcblib) {
       state.libpkg.packages = [];
       state.libpkg.selectedPath = null;

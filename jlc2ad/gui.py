@@ -46,6 +46,91 @@ def _first_path(result: Any) -> str | None:
     return None
 
 
+def _clean_path_input(value: Any) -> str:
+    return str(value or "").strip().strip('"').strip("'").strip()
+
+
+def _is_incomplete_unc_path(path_str: str) -> bool:
+    if not path_str.startswith(("\\\\", "//")):
+        return False
+    parts = [part for part in path_str.lstrip("\\/").replace("/", "\\").split("\\") if part]
+    return len(parts) < 2
+
+
+def _format_compile_error(exc: Exception, *, altium_reload: bool) -> str:
+    raw_msg = str(exc) or type(exc).__name__
+    winerr = getattr(exc, "winerror", None)
+    raw_lower = raw_msg.casefold()
+
+    if "dirty_source_doc" in raw_lower:
+        return (
+            "Altium Designer 中有未保存修改的源库文档（.SchLib / .PcbLib），已自动中止以保护未保存的编辑。"
+            "请在 Altium Designer 中保存或关闭后重试。\n"
+            f"{raw_msg}"
+        )
+    if "file_attribute_readonly" in raw_lower or "read-only attribute" in raw_lower:
+        return (
+            "目标 .IntLib 文件带有只读（Read-Only）属性（常见于 SVN/Git 检出或目录设置），无法覆盖。"
+            "请取消该文件的只读属性后重试。\n"
+            f"{raw_msg}"
+        )
+    if "uac/uipi" in raw_lower or "elevation" in raw_lower:
+        return (
+            "检测到 jlc2ad 与 Altium Designer 的运行权限不一致（管理员与普通用户存在 UAC/UIPI 隔离），无法通信。"
+            "请使用与 Altium Designer 相同的权限启动 jlc2ad 后重试。\n"
+            f"{raw_msg}"
+        )
+    if isinstance(exc, TimeoutError) or "timed out" in raw_lower:
+        return (
+            "等待 Altium Designer 热重编与刷新超时（可能 AD 弹出对话框或正在执行其他操作）。"
+            "请检查 Altium Designer 窗口状态后重试。\n"
+            f"{raw_msg}"
+        )
+    if "multiple altium designer instances" in raw_lower:
+        return (
+            "检测到多个 Altium Designer 实例同时占用了目标 .IntLib。"
+            "请关闭多余的 Altium Designer 实例，仅保留一个后重试。\n"
+            f"{raw_msg}"
+        )
+    if "stale relocated" in raw_lower or "relocated document paths" in raw_lower:
+        return (
+            "当前 .LibPkg 中包含失效的重定位源库路径，无法委托 Altium Designer 热重编。"
+            "请在 Altium Designer 中修正工程内的 .SchLib / .PcbLib 路径后重试。\n"
+            f"{raw_msg}"
+        )
+    if (
+        "instead of the expected" in raw_lower
+        or "stale in-memory" in raw_lower
+        or "stale output" in raw_lower
+    ):
+        return (
+            "Altium Designer 热重编后的器件数或产物与磁盘库不一致"
+            "（可能正以旧内存内容打开着 .SchLib）。"
+            "请在 Altium Designer 中关闭或重新加载已打开的 .SchLib 后重试。\n"
+            f"{raw_msg}"
+        )
+    if "directory permission denied" in raw_lower:
+        return (
+            "目标输出目录写入权限不足，无法创建 .IntLib 文件。"
+            "请检查输出目录权限后重试。\n"
+            f"{raw_msg}"
+        )
+    is_lock = (
+        isinstance(exc, PermissionError)
+        or winerr in (5, 32, 33)
+        or "locked by another process" in raw_lower
+    )
+    if is_lock:
+        prefix = "目标 .IntLib 文件无法覆盖。"
+        if not altium_reload:
+            prefix += (
+                "若文件由 Altium Designer 占用，请勾选"
+                "「被 AD 占用时自动委托 AD25/26 热重编并刷新」后重试。"
+            )
+        return f"{prefix}\n{raw_msg}"
+    return raw_msg
+
+
 def _format_file_size(num_bytes: int) -> str:
     if num_bytes >= 1024 * 1024:
         return f"{num_bytes / (1024 * 1024):.2f} MB"
@@ -489,15 +574,15 @@ class WorkbenchApi:
             parts = list(dict.fromkeys(normalize_part_id(str(item)) for item in raw_parts))
 
             mode = str(options.get("mode") or "library")
-            step_dir = str(options.get("step_dir") or "").strip() or None
+            step_dir = _clean_path_input(options.get("step_dir")) or None
             if mode == "directory":
-                out_dir = str(options.get("out_dir") or "").strip() or None
+                out_dir = _clean_path_input(options.get("out_dir")) or None
                 per_part = bool(options.get("per_part", False))
                 schlib_path = None
                 pcblib_path = None
             else:
-                schlib_path = str(options.get("schlib_path") or "").strip() or None
-                pcblib_path = str(options.get("pcblib_path") or "").strip() or None
+                schlib_path = _clean_path_input(options.get("schlib_path")) or None
+                pcblib_path = _clean_path_input(options.get("pcblib_path")) or None
                 out_dir = None
                 per_part = False
 
@@ -648,7 +733,7 @@ class WorkbenchApi:
             mode = str(options.get("mode") or "library")
             allow_duplicate_fields = bool(options.get("allow_duplicate_fields", True))
             if mode == "directory":
-                raw_dir = str(options.get("out_dir") or "").strip()
+                raw_dir = _clean_path_input(options.get("out_dir"))
                 if not raw_dir:
                     raise ValueError("请先指定库输出目录。")
                 folder = Path(raw_dir)
@@ -680,8 +765,8 @@ class WorkbenchApi:
                 ]
                 return {"ok": True, "data": inventories}
 
-            schlib = str(options.get("schlib_path") or "").strip() or None
-            pcblib = str(options.get("pcblib_path") or "").strip() or None
+            schlib = _clean_path_input(options.get("schlib_path")) or None
+            pcblib = _clean_path_input(options.get("pcblib_path")) or None
             if not schlib and not pcblib:
                 raise ValueError("请先填写或选择至少一个 .SchLib 或 .PcbLib 文件路径。")
             inventory = list_library(schlib_path=schlib, pcblib_path=pcblib,
@@ -700,18 +785,20 @@ class WorkbenchApi:
 
             raw_targets: list[str] = []
             for key in ("schlib", "schlib_path", "pcblib", "pcblib_path"):
-                value = str(opts.get(key) or "").strip()
-                if value:
+                value = _clean_path_input(opts.get(key))
+                if value and not _is_incomplete_unc_path(value):
                     raw_targets.append(value)
 
             extra_targets = opts.get("target_paths")
             if isinstance(extra_targets, (list, tuple)):
                 for item in extra_targets:
-                    value = str(item or "").strip()
-                    if value:
+                    value = _clean_path_input(item)
+                    if value and not _is_incomplete_unc_path(value):
                         raw_targets.append(value)
-            elif isinstance(extra_targets, str) and extra_targets.strip():
-                raw_targets.append(extra_targets.strip())
+            elif isinstance(extra_targets, str):
+                value = _clean_path_input(extra_targets)
+                if value and not _is_incomplete_unc_path(value):
+                    raw_targets.append(value)
 
             targets = list(dict.fromkeys(raw_targets))
             if not targets:
@@ -726,14 +813,14 @@ class WorkbenchApi:
         """Compile an Altium .LibPkg with optional live reload in a background job."""
         try:
             opts = options if isinstance(options, dict) else {}
-            raw_libpkg = str(opts.get("libpkg_path") or "").strip().strip('"').strip("'")
+            raw_libpkg = _clean_path_input(opts.get("libpkg_path"))
             if not raw_libpkg:
                 raise ValueError("未指定 .LibPkg 文件路径。")
             libpkg_file = Path(raw_libpkg).expanduser()
             if not libpkg_file.is_file():
                 raise FileNotFoundError(f"找不到 .LibPkg 文件：{libpkg_file}")
 
-            raw_output = str(opts.get("output_path") or "").strip().strip('"').strip("'")
+            raw_output = _clean_path_input(opts.get("output_path"))
             output_path = raw_output or None
             backup = bool(opts.get("backup", False))
             allow_duplicate_fields = bool(opts.get("allow_duplicate_fields", True))
@@ -780,7 +867,7 @@ class WorkbenchApi:
                         ),
                     }
                 ]
-                if res.compile_backend == "altium":
+                if res.compile_backend == "altium" and res.reloaded_in_altium:
                     done_events.append(
                         {
                             "level": "ok",
@@ -818,36 +905,7 @@ class WorkbenchApi:
                     job["result"] = payload
                     job["status"] = "done"
             except Exception as exc:
-                raw_msg = str(exc) or type(exc).__name__
-                winerr = getattr(exc, "winerror", None)
-                raw_lower = raw_msg.casefold()
-                is_stale_schlib = (
-                    "instead of the expected" in raw_lower
-                    or "stale in-memory" in raw_lower
-                    or "stale output" in raw_lower
-                )
-                is_lock = (
-                    isinstance(exc, PermissionError)
-                    or winerr in (5, 32, 33)
-                    or "locked by another process" in raw_lower
-                )
-                if is_stale_schlib:
-                    err_msg = (
-                        "Altium Designer 热重编后的器件数或产物与磁盘库不一致"
-                        "（可能正以旧内存内容打开着 .SchLib）。"
-                        "请在 Altium Designer 中关闭或重新加载已打开的 .SchLib 后重试。"
-                        f"{raw_msg}"
-                    )
-                elif is_lock:
-                    err_msg = "目标 .IntLib 文件无法覆盖。"
-                    if not altium_reload:
-                        err_msg += (
-                            "若文件由 Altium Designer 占用，请勾选"
-                            "「被 AD 占用时自动委托 AD25/26 热重编并刷新」后重试。"
-                        )
-                    err_msg += raw_msg
-                else:
-                    err_msg = raw_msg
+                err_msg = _format_compile_error(exc, altium_reload=altium_reload)
                 with self._lock:
                     job["events"].append({"level": "err", "message": f"编译失败：{err_msg}"})
                     job["error"] = err_msg
@@ -866,7 +924,7 @@ class WorkbenchApi:
         try:
             import webview
 
-            raw_current = str(current or "").strip().strip('"')
+            raw_current = _clean_path_input(current)
             current_path = Path(raw_current).expanduser() if raw_current else None
             initial_dir = ""
             initial_name = ""

@@ -6,7 +6,7 @@
 
 **jlc2ad** 是一款面向 Altium Designer 的嘉立创（LCSC / EasyEDA）元器件联网搜索、在线高保真预览与原生库入库工具。支持在现代三栏桌面工作台中实时浏览原理图、分层 PCB 封装与 3D 模型，直接无损合并到已有 `.SchLib` / `.PcbLib`（自动嵌入原始高精度 STEP），并支持无需启动 Altium Designer 直接将 `.LibPkg` 原生编译为 `.IntLib` 集成库，同时提供完整的命令行（CLI）接口供脚本与 AI 操控，**全程零缓存、零中间文件残留**。
 
-> **免安装直接下载**：前往 **[GitHub Releases 最新版本](https://github.com/ZHUOZHUOO/jlc2ad/releases/latest)**，或直接下载当前便携版 **[jlc2ad-v1.3.0-win64.zip](https://github.com/ZHUOZHUOO/jlc2ad/releases/download/v1.3.0/jlc2ad-v1.3.0-win64.zip)**（Windows 10/11 64 位，无需安装 Python 或 Altium Designer）。
+> **免安装直接下载**：前往 **[GitHub Releases 最新版本](https://github.com/ZHUOZHUOO/jlc2ad/releases/latest)**，或直接下载当前便携版 **[jlc2ad-v1.3.1-win64.zip](https://github.com/ZHUOZHUOO/jlc2ad/releases/download/v1.3.1/jlc2ad-v1.3.1-win64.zip)**（Windows 10/11 64 位，无需安装 Python 或 Altium Designer）。
 
 ---
 
@@ -27,7 +27,7 @@
 ## 快速上手（便携绿色版）
 
 ### 第一步：下载与解压
-1. 从 [Releases 页面](https://github.com/ZHUOZHUOO/jlc2ad/releases/latest) 下载 `jlc2ad-v1.3.0-win64.zip`。
+1. 从 [Releases 页面](https://github.com/ZHUOZHUOO/jlc2ad/releases/latest) 下载 `jlc2ad-v1.3.1-win64.zip`。
 2. **解压整个 `jlc2ad/` 文件夹**到任意本地路径（例如 `D:\Tools\jlc2ad\`）。
    > 请保留目录内同级的 `_internal/` 文件夹，不要只单独拷贝 `.exe` 文件。
 3. 系统要求：**Windows 10 / 11（64 位）**，桌面端直接复用系统内置的 **Microsoft Edge WebView2 Runtime**（Win11 及常规更新后的 Win10 均已自带），全本地资源运行、零外部 CDN。
@@ -49,7 +49,7 @@
 5. **一键编译上层集成库（`.LibPkg` → `.IntLib`）**：
    - 在 **「导入指定库」** 模式下，若所选 `.SchLib` / `.PcbLib` 位于某个 Altium 集成库工程（`.LibPkg`）之下，右侧会自动识别并显示 **「上层集成库 (.LibPkg)」** 卡片，实时展示编译状态（`未编译` / `需重新编译` / `已是最新`）与目标 `.IntLib` 文件名（若存在多个匹配的 `.LibPkg` 可下拉切换）。
    - 入库完成后状态会自动更新为 `需重新编译`。点击 **「重新编译集成库 (.IntLib)」** 即可原生编译并回读校验，遵循「生成 `.bak` 备份」与「兼容重复字段」选项。
-   - 卡片默认勾选 **「被 AD 占用时自动委托 AD25/26 热重编并刷新」**。当 `.LibPkg` 的默认 `.IntLib` 仅被运行中的 Altium Designer 占用时，工作台可委托 AD 原地重编并刷新 Components 面板，无需重启。
+   - 卡片默认勾选 **「被 AD 占用时自动委托 AD25/26 热重编并刷新」**。当 `.LibPkg` 的默认 `.IntLib` 被运行中的 Altium Designer 占用时，工作台可委托 AD 原地重编并刷新 Components 面板（自动关闭并重新加载已打开且未修改的 `.SchLib` / `.PcbLib`，若检测到存在未保存修改则自动中止以保护编辑内容，且不影响其他打开工程），无需重启。
 
 ### 第三步：在 Altium Designer 中使用
 - 若是新建的库文件，在 Altium Designer 中直接打开或添加到工程（`Project -> Add Existing to Project`）即可放置器件。
@@ -92,7 +92,7 @@ jlc2ad import C14663 --step-dir .\models --require-3d
 jlc2ad list --schlib .\Parts.SchLib --pcblib .\Parts.PcbLib --json
 ```
 
-`compile` 和 `import --compile-intlib` 默认启用 `--altium-reload`。当运行中的 AD25/26 独占默认 `.IntLib` 且 `.LibPkg` 引用可直接解析时，工具可委托 AD 热重编并刷新已安装库。使用 `--no-altium-reload` 可关闭委托。成功使用热重编时，文本输出会显示 `[Altium live reload]`，JSON 会报告 `compile_backend` 和 `reloaded_in_altium`。
+`compile` 和 `import --compile-intlib` 默认启用 `--altium-reload`。当运行中的 AD25/26 占用默认 `.IntLib` 且 `.LibPkg` 源库路径有效时，工具可委托 AD 原地热重编并刷新已安装库（自动重载未修改的已打开 `.SchLib` / `.PcbLib`，若存在未保存修改则安全中止保护编辑）。使用 `--no-altium-reload` 可关闭委托。成功使用热重编时，文本输出会显示 `[Altium live reload]`，JSON 会报告 `compile_backend` 和 `reloaded_in_altium`。
 
 <details>
 <summary>查看详细参数说明与核心转换规则</summary>
@@ -139,7 +139,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m jlc2ad.gui --self-test
 ```
 
-测试套件包含 161 项离线回归与集成用例，基于 12 颗真实器件快照并通过 OpenCASCADE 在系统临时目录生成测试 STEP，完整覆盖搜索、预览、精确无损与非铜层曲面逼近、双节点竞速、封装叠加、历史 `.PcbLib` OLE 无损合并、已有 `.SchLib` 重复字段兼容开关、原生 `.LibPkg` 发现与 `.IntLib` 编译、AD 热重编的模拟调用、合并事务、CLI 与 WebView2 抽屉布局。
+测试套件包含 169 项离线回归与集成用例，基于 12 颗真实器件快照并通过 OpenCASCADE 在系统临时目录生成测试 STEP，完整覆盖搜索、预览、精确无损与非铜层曲面逼近、双节点竞速、封装叠加、历史 `.PcbLib` OLE 无损合并、已有 `.SchLib` 重复字段兼容开关、原生 `.LibPkg` 发现与 `.IntLib` 编译、AD 热重编的模拟调用、合并事务、CLI 与 WebView2 抽屉布局。
 
 ### 自行构建 Windows 便携 EXE
 

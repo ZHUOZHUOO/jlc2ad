@@ -17,7 +17,9 @@ from altium_monkey.altium_sch_auxiliary_codec import encode_auxiliary_stream
 from jlc2ad.library import import_parts, inspect_parts, list_library
 from jlc2ad.models import StyleProfile
 from jlc2ad.pcblib_merge import (
+    _SectionKeyEntryRaw,
     _parse_toc_lines,
+    _resolve_existing_storage,
     merge_pcblib_raw,
     read_pcblib_footprint_names,
 )
@@ -915,3 +917,35 @@ class LibraryTransactions(unittest.TestCase):
         self._ok(summary)
         self.assertTrue(self.sch.exists())
         self.assertEqual(stale.read_bytes(), b"leftover")
+
+    def test_pcblib_merge_handles_lf_only_toc_nul_placeholder_and_claimed_ole_keys(self):
+        # 1) LF-only TOC stream parses all footprint entries cleanly.
+        lf_body = (
+            b"Name=FP1|Pad Count=2|Height=0|Description=one\n"
+            b"Name=FP2|Pad Count=4|Height=0|Description=two\n\x00"
+        )
+        lf_toc = struct.pack("<I", len(lf_body)) + lf_body
+        lines, ended_crlf, had_nul, multi_chunk, trailing = _parse_toc_lines(lf_toc)
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith(b"Name=FP1|"))
+        self.assertTrue(lines[1].startswith(b"Name=FP2|"))
+        self.assertTrue(ended_crlf)
+        self.assertTrue(had_nul)
+        self.assertFalse(multi_chunk)
+        self.assertEqual(trailing, b"")
+
+        # 2) NUL-only <4B placeholder TOC streams are treated as empty; non-NUL <4B still fails.
+        for nul_payload in (b"\x00", b"\x00\x00", b"\x00\x00\x00"):
+            with self.subTest(nul_payload=nul_payload):
+                self.assertEqual(_parse_toc_lines(nul_payload), ([], True, True, False, b""))
+        with self.assertRaises(ValueError):
+            _parse_toc_lines(b"ab")
+
+        # 3) _resolve_existing_storage never resolves a 31-char truncated storage claimed by another footprint.
+        prefix31 = "CONN-SMD_32P-P0.50_LONGPREFIX_X"  # 31 chars
+        claimed_a = prefix31 + "_ALPHA"
+        other_b = prefix31 + "_BETA"
+        section_keys = [_SectionKeyEntryRaw(raw_pair=b"", full_name=claimed_a, ole_key=prefix31)]
+        roots = {prefix31.casefold(): prefix31}
+        self.assertEqual(_resolve_existing_storage(claimed_a, section_keys, roots), prefix31)
+        self.assertIsNone(_resolve_existing_storage(other_b, section_keys, roots))
