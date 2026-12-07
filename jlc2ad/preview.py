@@ -121,10 +121,10 @@ def _build_preview_3d(
 
     for model in downloaded:
         try:
-            attrs = model.source_transform
-            rotation = numbers(str(attrs.get("c_rotation", "0,0,0")))
-            location = numbers(str(attrs.get("c_origin", f"{origin[0]},{origin[1]}")))
-            lowest_z_mm = float(attrs.get("z", 0)) * 0.254
+            attrs = model.source_transform or {}
+            rotation = numbers(str(attrs.get("c_rotation") or "0,0,0"))
+            location = numbers(str(attrs.get("c_origin") or f"{origin[0]},{origin[1]}"))
+            lowest_z_mm = float(attrs.get("z") or 0) * 0.254
             if (
                 len(rotation) != 3
                 or len(location) != 2
@@ -190,7 +190,7 @@ def _build_preview_3d(
             else:
                 all_tri_materials.extend([-1] * len(tris))
             model_count += 1
-        except (ValueError, RuntimeError, OverflowError, OSError) as exc:
+        except (ValueError, RuntimeError, OverflowError, OSError, TypeError) as exc:
             warnings.append(f"3D model {model.uuid} preview failed: {exc}")
 
     if not all_points or not all_triangles:

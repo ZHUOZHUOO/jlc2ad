@@ -560,6 +560,29 @@ class FilledSilkscreenChecks(NativeLibraryChecks):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 filled_arc_disks(path, (0, 0))
 
+    def test_circular_arc_and_filled_arc_disks_accept_scientific_notation(self):
+        center, radius, start, end = circular_arc("M 1e-5 0 A 1E1 1e+1 0 0 1 10 10", (0, 0))
+        self.assertAlmostEqual(radius, 100.0, places=4)
+        self.assertTrue(all(math.isfinite(v) for v in (*center, start, end)))
+
+        sci_disks_explicit = (
+            "M 1e-5 0 A 1e0 1E0 0 1 1 2 0 A 1e0 1e0 0 1 1 1e-5 0 Z"
+        )
+        sci_disks_implicit = (
+            "M 1e-5 0 A 1e0 1E0 0 1 1 2 0 1e0 1e0 0 1 1 1e-5 0 z"
+        )
+        for path in (sci_disks_explicit, sci_disks_implicit):
+            with self.subTest(path=path):
+                disks = filled_arc_disks(path, (0, 0))
+                self.assertEqual(len(disks), 2)
+                for _, r in disks:
+                    self.assertAlmostEqual(r, 10.0, places=3)
+
+        with self.assertRaises(ValueError):
+            circular_arc("M 1 2 e A 10 10 0 0 1 10 10", (0, 0))
+        with self.assertRaises(ValueError):
+            filled_arc_disks("M 1 2 e A 1 1 0 1 1 2 0 A 1 1 0 1 1 1 2 Z", (0, 0))
+
     def test_real_part_readback_and_copper_scope(self):
         part = fixture_part("C79313")
         result = self.convert(part, embed_3d=False)
@@ -1066,3 +1089,17 @@ class SymbolFidelityChecks(NativeLibraryChecks):
         part = fixture_part("C14663", include_3d=False)
         part.footprint_data["shape"].append(f"SOLIDREGION~3~~{open_curve}~solid~open~~~~0")
         self.assertTrue(self.convert(part, embed_3d=False).blockers)
+
+    def test_symbol_text_handles_empty_angle_and_14_field_record(self):
+        extra = [
+            "T~L~50~0~~#880000~~9pt~normal~normal~~comment~EMPTY_ANGLE~1~start~t1~0",
+            "T~L~60~0~90~#880000~~9pt~normal~normal~~comment~SHORT14~1",
+        ]
+        symbol, result, _ = self.convert_symbol("C14663", extra)
+        self.assertEqual(result.blockers, [])
+        labels = {o.text: o for o in symbol.objects if type(o).__name__ == "AltiumSchLabel"}
+        self.assertIn("EMPTY_ANGLE", labels)
+        self.assertIn("SHORT14", labels)
+        self.assertEqual(labels["EMPTY_ANGLE"].orientation, altium.TextOrientation.DEGREES_0)
+        self.assertEqual(labels["SHORT14"].orientation, altium.TextOrientation.DEGREES_270)
+        self.assertEqual(labels["SHORT14"].justification, altium.TextJustification.BOTTOM_LEFT)

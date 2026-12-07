@@ -14,6 +14,7 @@ from pathlib import Path
 import shutil
 import tempfile
 from threading import Lock
+import uuid
 
 from altium_monkey import AltiumPcbLib, AltiumSchImplementation, AltiumSchLib
 from altium_monkey.altium_pcb_embedded_model_compose import resolve_footprint_body_model_entries
@@ -244,6 +245,7 @@ def _write_sch_candidate(
     expected_fonts = imported.font_manager.fonts
     candidate = imported_path
     if existing is not None:
+        existing.font_manager = imported.font_manager
         _copy_symbol(existing, imported, incoming, incoming.name, incoming.original_name)
         existing._sync_file_header_font_table()
         candidate = work / "candidate.SchLib"
@@ -464,7 +466,9 @@ def _publish_prepared(outputs: list[_Output], backup: bool) -> None:
                 continue
             _check_baseline(output)
             output.path.parent.mkdir(parents=True, exist_ok=True)
-            pending = output.path.with_name(f"{output.path.name}.{os.getpid()}.jlc2adtmp")
+            pending = output.path.with_name(
+                f"{output.path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.jlc2adtmp"
+            )
             _exclusive_copy(output.current, pending)
             pending_paths.add(pending)
             stages.append((output, pending))

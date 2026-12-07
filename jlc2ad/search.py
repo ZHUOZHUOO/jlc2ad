@@ -69,14 +69,14 @@ def _parse_item(raw: object) -> SearchItem | None:
     image_url = _clean_url(images[0]) if isinstance(images, list) and images else ""
     mpn = str(attrs.get("Manufacturer Part") or raw.get("display_title") or raw.get("title") or "").strip()
     title = str(attrs.get("LCSC Part Name") or raw.get("display_title") or raw.get("title") or mpn).strip()
-    footprint = str(attrs.get("Supplier Footprint") or "").strip()
+    footprint = _clean_text(attrs.get("Supplier Footprint"))
     manufacturer = _clean_text(attrs.get("Manufacturer"))
     description = _clean_text(raw.get("description"))
     part_class = str(attrs.get("JLCPCB Part Class") or "").strip()
     model_title = str(attrs.get("3D Model Title") or "").strip()
-    raw_model_uid = str(attrs.get("3D Model") or "").strip()
+    raw_model_uid = _clean_text(attrs.get("3D Model"))
     model_uuid = raw_model_uid if len(raw_model_uid) == 32 and all(c in "0123456789abcdefABCDEF" for c in raw_model_uid) else ""
-    has_3d = bool(raw_model_uid)
+    has_3d = bool(model_uuid)
     datasheet_url = _clean_url(attrs.get("Datasheet"))
 
     return SearchItem(
@@ -134,7 +134,7 @@ def _post_search(host: str, query: str, page: int, page_size: int, timeout: floa
             if not isinstance(result, dict):
                 raise ValueError("Search response missing result object")
             return result
-        except (OSError, HTTPException, ValueError, zlib.error) as exc:
+        except (OSError, HTTPException, ValueError, zlib.error, EOFError) as exc:
             permanent = isinstance(exc, HTTPError) and exc.code in (400, 401, 403, 404)
             if permanent or attempt == retries:
                 raise RuntimeError(f"{url}: {exc}") from exc

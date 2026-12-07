@@ -118,7 +118,7 @@ def _download(url, timeout, retries, decode, *, stop_event: threading.Event | No
             return decode(data)
         except _DownloadAborted:
             raise
-        except (OSError, HTTPException, ValueError, zlib.error) as exc:
+        except (OSError, HTTPException, ValueError, zlib.error, EOFError) as exc:
             permanent = isinstance(exc, HTTPError) and exc.code in (400, 401, 403, 404)
             if permanent or attempt == retries or (stop_event is not None and stop_event.is_set()):
                 raise RuntimeError(f"{url}: {exc}") from exc
