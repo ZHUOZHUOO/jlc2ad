@@ -70,6 +70,8 @@ def _parser() -> argparse.ArgumentParser:
     for command in (importer, inventory):
         command.add_argument("--schlib", type=Path, help="Altium schematic library")
         command.add_argument("--pcblib", type=Path, help="Altium PCB library")
+        command.add_argument("--allow-dup-fields", action=argparse.BooleanOptionalAction, default=True,
+                             help="Allow duplicate fields in existing SchLib records (default: enabled)")
     importer.add_argument("--step-dir", type=Path, help="Export standalone STEP files")
     importer.add_argument("--out-dir", type=Path, help="Export a SchLib/PcbLib pair to this directory")
     importer.add_argument("--per-part", action="store_true", help="Create one library pair per part")
@@ -117,7 +119,7 @@ def _run_import(args, parts, profile):
         parts, schlib_path=args.schlib, pcblib_path=args.pcblib, step_dir=args.step_dir,
         out_dir=args.out_dir, per_part=args.per_part, on_conflict=args.on_conflict,
         embed_3d=not args.no_3d, require_3d=args.require_3d, backup=args.backup,
-        restyle=not args.no_restyle, style_profile=profile,
+        restyle=not args.no_restyle, style_profile=profile, allow_duplicate_fields=args.allow_dup_fields,
     )
     if args.json:
         result = asdict(summary)
@@ -154,7 +156,8 @@ def _run_inspect(args, parts, profile):
 def _run_list(args):
     from .library import list_library
 
-    inventory = list_library(schlib_path=args.schlib, pcblib_path=args.pcblib)
+    inventory = list_library(schlib_path=args.schlib, pcblib_path=args.pcblib,
+                             allow_duplicate_fields=args.allow_dup_fields)
     if args.json:
         print(json.dumps(asdict(inventory), ensure_ascii=False, indent=2))
     else:
@@ -165,6 +168,7 @@ def _run_list(args):
         for footprint in inventory.footprints:
             print(f"  Footprint  {footprint['name']}  ({footprint['pad_count']} pads,"
                   f" {footprint['body_count']} bodies)")
+        _print_details([], inventory.warnings)
     return 0
 
 

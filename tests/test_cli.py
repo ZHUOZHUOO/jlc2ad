@@ -8,10 +8,14 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+
+from altium_monkey.altium_ole import AltiumOleWriter
+from altium_monkey.altium_schlib_container import SCHLIB_V5_HEADER
 
 from jlc2ad import cli
 from jlc2ad.cli import main
@@ -153,6 +157,25 @@ class CommandLine(unittest.TestCase):
                 status = exc.code
         return status, out.getvalue(), err.getvalue()
 
+    @staticmethod
+    def _write_duplicate_header_library(path):
+        payload = f"|HEADER={SCHLIB_V5_HEADER}|CompCount=0|MinorVersion=1|minorversion=2\0".encode("ascii")
+        writer = AltiumOleWriter()
+        writer.add_stream("FileHeader", len(payload).to_bytes(4, "little") + payload)
+        writer.write(path)
+
+    def _await_gui_job(self, bridge, started):
+        self.assertTrue(started["ok"], started)
+        job_id = started["data"]["job_id"]
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            snap = bridge.get_job_status(job_id, 0)
+            self.assertTrue(snap["ok"], snap)
+            if snap["data"]["status"] != "running":
+                return snap["data"]
+            time.sleep(0.02)
+        self.fail("GUI import did not finish within 10 seconds")
+
     def test_json_import_inspect_list_and_human_outputs(self):
         file = self.root / "parts.json"
         file.write_text('{"parts":["c14663"]}', encoding="utf-8")
@@ -179,9 +202,44 @@ class CommandLine(unittest.TestCase):
         status, out, err = self._run("list", *options, "--json")
         self.assertEqual((status, err), (0, ""))
         self.assertEqual(json.loads(out)["symbol_count"], 1)
+        self.assertEqual(json.loads(out)["warnings"], [])
         status, out, err = self._run("list", *options)
         self.assertEqual((status, err), (0, ""))
         self.assertIn("CC0603KRX7R9BB104", out)
+
+    def test_import_and_list_duplicate_field_flags(self):
+        sch = self.root / "Legacy.SchLib"
+        self._write_duplicate_header_library(sch)
+        original = sch.read_bytes()
+        for command in (("import", "C14663", "--no-3d"), ("list",)):
+            with self.subTest(command=command):
+                status, out, err = self._run(*command, "--schlib", sch, "--no-allow-dup-fields")
+                self.assertEqual((status, out), (2, ""), err)
+                for detail in (sch.name, "FileHeader", "--no-allow-dup-fields"):
+                    self.assertIn(detail, err)
+                self.assertEqual(sch.read_bytes(), original)
+
+        for flag in ((), ("--allow-dup-fields",)):
+            with self.subTest(flag=flag):
+                sch.write_bytes(original)
+                status, out, err = self._run("list", "--schlib", sch, *flag)
+                self.assertEqual((status, err), (0, ""), out)
+                self.assertIn("Warning", out)
+                self.assertIn("FileHeader", out)
+                self.assertIn("minorversion", out.casefold())
+                self.assertEqual(sch.read_bytes(), original)
+                status, out, err = self._run("list", "--schlib", sch, "--json", *flag)
+                self.assertEqual((status, err), (0, ""), out)
+                self.assertTrue(any("FileHeader" in warning for warning in json.loads(out)["warnings"]))
+
+                status, out, err = self._run("import", "C14663", "--schlib", sch, "--no-3d", "--json", *flag)
+                self.assertEqual((status, err), (0, ""), out)
+                outcome = json.loads(out)["outcomes"][0]
+                self.assertEqual(outcome["symbol_action"], "added")
+                self.assertTrue(any("FileHeader" in warning for warning in outcome["warnings"]))
+                status, out, err = self._run("list", "--schlib", sch, "--no-allow-dup-fields", "--json")
+                self.assertEqual((status, err), (0, ""), out)
+                self.assertEqual(json.loads(out)["warnings"], [])
 
     def test_partial_failures_preserve_good_parts_and_set_status_one(self):
         status, out, err = self._run("import", "C13", "C14", "C14663", "--out-dir", self.root, "--json", "--no-3d")
@@ -339,7 +397,6 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
 
     def test_gui_bridge_import_and_list_invoke_library_api(self):
-        import time
         from jlc2ad.gui import WorkbenchApi
 
         bridge = WorkbenchApi()
@@ -357,18 +414,7 @@ class CommandLine(unittest.TestCase):
                 "pcblib_path": str(pcb),
                 "embed_3d": False,
             })
-            self.assertTrue(started["ok"], started)
-            job_id = started["data"]["job_id"]
-            deadline = time.monotonic() + 10.0
-            final = None
-            while time.monotonic() < deadline:
-                snap = bridge.get_job_status(job_id, 0)
-                self.assertTrue(snap["ok"])
-                if snap["data"]["status"] != "running":
-                    final = snap["data"]
-                    break
-                time.sleep(0.02)
-            self.assertIsNotNone(final)
+            final = self._await_gui_job(bridge, started)
             self.assertEqual(final["status"], "done", final)
             self.assertEqual(final["result"]["succeeded_count"], 2)
             self.assertTrue(sch.is_file() and pcb.is_file())
@@ -381,3 +427,31 @@ class CommandLine(unittest.TestCase):
             self.assertTrue(listed["ok"], listed)
             self.assertEqual(listed["data"][0]["symbol_count"], 2)
             self.assertEqual(listed["data"][0]["footprint_count"], 2)
+
+    def test_gui_bridge_forwards_duplicate_field_option_and_warnings(self):
+        from jlc2ad.gui import WorkbenchApi
+
+        bridge = WorkbenchApi()
+        direct = self.root / "Legacy.SchLib"
+        for path in (direct, self.root / "jlc2ad.SchLib", self.root / "C14663.SchLib"):
+            self._write_duplicate_header_library(path)
+
+        for options in ({"schlib_path": str(direct)}, {"mode": "directory", "out_dir": str(self.root)},
+                        {"mode": "directory", "out_dir": str(self.root), "per_part": True}):
+            with self.subTest(options=options):
+                strict = bridge.list_targets({**options, "allow_duplicate_fields": False})
+                self.assertFalse(strict["ok"], strict)
+                self.assertIn("FileHeader", strict["error"])
+                listed = bridge.list_targets(options)
+                self.assertTrue(listed["ok"], listed)
+                self.assertTrue(any("FileHeader" in warning for warning in listed["data"][0]["warnings"]))
+
+        options = {"part_ids": ["C14663"], "schlib_path": str(direct), "embed_3d": False}
+        with patch("jlc2ad.fetch.fetch_part", self._fetch):
+            strict = self._await_gui_job(bridge, bridge.start_import({**options, "allow_duplicate_fields": False}))
+            self.assertEqual(strict["status"], "error", strict)
+            self.assertIn("FileHeader", strict["error"])
+            final = self._await_gui_job(bridge, bridge.start_import(options))
+        self.assertEqual(final["status"], "done", final)
+        self.assertEqual(final["result"]["succeeded_count"], 1)
+        self.assertTrue(any("FileHeader" in warning for warning in final["events"][0]["warnings"]))

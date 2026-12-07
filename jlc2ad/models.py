@@ -121,6 +121,7 @@ class LibraryInventory:
     embedded_model_count: int = 0
     symbol_count: int = 0
     footprint_count: int = 0
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass

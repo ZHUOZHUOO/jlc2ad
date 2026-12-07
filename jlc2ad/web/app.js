@@ -1157,6 +1157,7 @@
       embed_3d: $("opt-embed-3d").checked,
       require_3d: $("opt-require-3d").checked,
       backup: $("opt-backup").checked,
+      allow_duplicate_fields: $("opt-allow-dup-fields").checked,
       restyle: $("opt-restyle").checked,
     };
   }
@@ -1243,6 +1244,17 @@
         const lvl = outcome.status === "failed" ? "err" : outcome.status === "skipped" ? "warn" : "ok";
         appendLog(`${outcome.lcsc}  [${STATUS_ZH[outcome.status] || outcome.status}] ${acts}${outcome.error ? ` — ${outcome.error}` : ""}`, lvl);
         for (const b of outcome.blockers || []) appendLog(`  阻断: ${b}`, "err");
+        let padExtCount = 0;
+        for (const warning of outcome.warnings || []) {
+          if (/^Pad\s+[^:]+:\s+extended source fields present/i.test(warning)) {
+            padExtCount += 1;
+          } else {
+            appendLog(`  提示：${warning}`, "warn");
+          }
+        }
+        if (padExtCount > 0) {
+          appendLog(`  提示：${padExtCount} 个焊盘包含扩展属性，阻焊/钢网扩展将使用 Altium 默认规则`, "warn");
+        }
       },
       (summary) => {
         const text = `完成：${summary.succeeded_count} 成功，${summary.skipped_count} 跳过，${summary.failed_count} 失败`;
@@ -1311,6 +1323,7 @@
 
       for (const inv of inventories) {
         totalSymbols += inv.symbol_count || 0;
+        for (const warning of inv.warnings || []) appendLog(`  提示：${warning}`, "warn");
         const header = document.createElement("div");
         header.style.marginBottom = "6px";
         const src = [inv.schlib_path, inv.pcblib_path].filter(Boolean).join("  |  ");

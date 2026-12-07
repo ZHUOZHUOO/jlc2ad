@@ -33,6 +33,8 @@ from .models import (
     PartOutcome,
     StyleProfile,
 )
+from .pcblib_merge import merge_pcblib_raw, read_pcblib_footprint_names
+from .schlib_compat import dedupe_schlib_for_save, load_schlib, save_schlib
 
 
 def _part_ids(values: Iterable[str] | str) -> list[str]:
@@ -198,6 +200,10 @@ def _write_sch_candidate(
     work: Path,
     pcb_name: str | None,
     footprint_name: str,
+    *,
+    target_path: Path,
+    allow_duplicate_fields: bool,
+    schlib_warnings: list[str],
 ) -> Path:
     incoming = source.symbols[0]
     link = None
@@ -207,18 +213,18 @@ def _write_sch_candidate(
 
     expected = {}
     if existing is not None:
-        excluded = {symbol.name for symbol in removed}
-        expected = {
-            symbol.name: _symbol_signature(symbol)
-            for symbol in existing.symbols if symbol.name not in excluded
-        }
+        for symbol in removed:
+            existing.remove_symbol(symbol)
+        # Snapshot the retained symbols after correcting serializer field aliases.
+        schlib_warnings.extend(dedupe_schlib_for_save(
+            existing, allow_duplicate_fields=allow_duplicate_fields, source_path=target_path,
+        ))
+        expected = {symbol.name: _symbol_signature(symbol) for symbol in existing.symbols}
         if removed:
-            for symbol in removed:
-                existing.remove_symbol(symbol)
             # Save the subset before reusing a removed storage key so an
             # overwritten symbol cannot inherit that storage's side streams.
             pruned = work / "retained.SchLib"
-            existing.save(pruned, sync_pin_text_data=False)
+            save_schlib(existing, pruned, allow_duplicate_fields=allow_duplicate_fields, source_path=target_path)
             existing = AltiumSchLib(pruned)
 
         # AltiumSchLib.merge takes the first font table without remapping later
@@ -243,17 +249,24 @@ def _write_sch_candidate(
         candidate = work / "candidate.SchLib"
         # Only the imported symbol needed synchronization. Keep the retained
         # symbols' PinTextData and PinVerticalMarginData streams byte-for-byte.
-        existing.save(candidate, sync_pin_text_data=False)
+        save_schlib(existing, candidate, allow_duplicate_fields=allow_duplicate_fields, source_path=target_path)
 
     _verify_schlib(AltiumSchLib(candidate), expected, expected_fonts, link)
     return candidate
 
 
-def _pcb_signatures(library: AltiumPcbLib, excluded: str | None = None) -> dict:
+def _pcb_signatures(
+    library: AltiumPcbLib,
+    excluded: str | None = None,
+    *,
+    only_names: set[str] | None = None,
+) -> dict:
     model_entries = library.get_embedded_model_entries()
     result = {}
     for footprint in library.footprints:
         if footprint.name == excluded:
+            continue
+        if only_names is not None and footprint.name not in only_names:
             continue
         primitives = tuple(
             (type(primitive), hashlib.sha256(primitive.serialize_to_binary()).digest())
@@ -277,25 +290,32 @@ def _write_pcb_candidate(
     imported_path = work / "imported.PcbLib"
     source.save(imported_path)
     imported = AltiumPcbLib(imported_path)
-    expected = _pcb_signatures(imported)
-    candidate = imported_path
-    if existing is not None:
-        kept = _pcb_signatures(existing, removed_name)
-        expected.update(kept)
-        if kept:
-            base_path = existing.filepath
-            if removed_name is not None:
-                base_path = work / "retained.PcbLib"
-                existing.save_subset(base_path, kept)
-            merged = AltiumPcbLib.combine([base_path, imported_path], verbose=False)
-            candidate = work / "candidate.PcbLib"
-            merged.save(candidate)
-    actual = _pcb_signatures(AltiumPcbLib(candidate))
-    if actual.keys() != expected.keys():
+    expected_incoming = _pcb_signatures(imported)
+    if existing is None:
+        return imported_path
+
+    candidate = work / "candidate.PcbLib"
+    merge_pcblib_raw(
+        Path(existing.filepath),
+        imported_path,
+        candidate,
+        removed_name=removed_name,
+    )
+    reloaded = AltiumPcbLib(candidate)
+    removed_folded = removed_name.casefold() if removed_name is not None else None
+    expected_parsed_names = {
+        fp.name
+        for fp in existing.footprints
+        if removed_folded is None or fp.name.casefold() != removed_folded
+    } | set(expected_incoming.keys())
+    actual_parsed_names = {fp.name for fp in reloaded.footprints}
+    if actual_parsed_names != expected_parsed_names:
         raise ValueError("PcbLib footprint table failed readback")
-    for name, signature in expected.items():
-        if actual[name] != signature:
-            raise ValueError(f"PcbLib primitives, bodies, or model payloads changed: {name}")
+
+    actual_incoming = _pcb_signatures(reloaded, only_names=set(expected_incoming.keys()))
+    for name, signature in expected_incoming.items():
+        if actual_incoming.get(name) != signature:
+            raise ValueError(f"PcbLib incoming footprint failed readback: {name}")
     return candidate
 
 
@@ -498,33 +518,53 @@ def _prepare_library_changes(
     batch_footprints: dict[tuple[Path, str], str],
     work: Path,
     outcome: PartOutcome,
+    *,
+    allow_duplicate_fields: bool,
+    schlib_warnings: list[str],
 ) -> tuple[list[tuple[_Output, Path]], tuple[Path, str] | None]:
     changes = []
-    old_sch = AltiumSchLib(sch.current) if sch is not None and sch.current is not None else None
+    old_sch = None
+    if sch is not None and sch.current is not None:
+        old_sch, warnings = load_schlib(
+            sch.current, allow_duplicate_fields=allow_duplicate_fields,
+            work_dir=work, source_path=sch.path,
+        )
+        schlib_warnings.extend(warnings)
     old_pcb = AltiumPcbLib(pcb.current) if pcb is not None and pcb.current is not None else None
     collisions = _symbol_conflicts(old_sch, converted.schlib.symbols[0], converted.lcsc) if sch is not None else []
     footprint_name = converted.footprint_name
-    existing_fp = next(
-        (fp for fp in old_pcb.footprints if fp.name.casefold() == footprint_name.casefold()),
-        None,
-    ) if old_pcb is not None else None
+    existing_fp_name = None
+    if pcb is not None and pcb.current is not None:
+        existing_fp_name = next(
+            (
+                name
+                for name in read_pcblib_footprint_names(pcb.current)
+                if name.casefold() == footprint_name.casefold()
+            ),
+            None,
+        )
+        if existing_fp_name is None and old_pcb is not None:
+            existing_fp_name = next(
+                (fp.name for fp in old_pcb.footprints if fp.name.casefold() == footprint_name.casefold()),
+                None,
+            )
     footprint_key = (pcb.path, footprint_name.casefold()) if pcb is not None else None
     first = batch_footprints.get(footprint_key) if footprint_key is not None else None
-    batch_reuse = existing_fp is not None and first is not None and first != converted.lcsc
+    batch_reuse = existing_fp_name is not None and first is not None and first != converted.lcsc
 
     if on_conflict == "error":
         if collisions:
             names = ", ".join(symbol.original_name for symbol in collisions)
             raise ValueError(f"conflict: symbol {names} already exists in {sch.path.name}")
-        if existing_fp is not None and not batch_reuse:
-            raise ValueError(f"conflict: footprint {existing_fp.name} already exists in {pcb.path.name}")
+        if existing_fp_name is not None and not batch_reuse:
+            raise ValueError(f"conflict: footprint {existing_fp_name} already exists in {pcb.path.name}")
 
     if pcb is not None:
-        if existing_fp is not None and (batch_reuse or on_conflict == "skip"):
+        if existing_fp_name is not None and (batch_reuse or on_conflict == "skip"):
             outcome.footprint_action = "reused"
-            footprint_name = existing_fp.name
+            footprint_name = existing_fp_name
         else:
-            removed = existing_fp.name if existing_fp is not None else None
+            removed = existing_fp_name
             candidate = _write_pcb_candidate(converted.pcblib, old_pcb, removed, work)
             changes.append((pcb, candidate))
             outcome.footprint_action = "overwritten" if removed is not None else "added"
@@ -535,6 +575,8 @@ def _prepare_library_changes(
             candidate = _write_sch_candidate(
                 converted.schlib, old_sch, collisions, work,
                 pcb.path.name if pcb is not None else None, footprint_name,
+                target_path=sch.path, allow_duplicate_fields=allow_duplicate_fields,
+                schlib_warnings=schlib_warnings,
             )
             changes.append((sch, candidate))
             outcome.symbol_action = "overwritten" if collisions else "added"
@@ -592,6 +634,7 @@ def import_parts(
     fetcher: Callable[..., FetchedPart] | None = None,
     progress_callback: Callable[[PartOutcome], None] | None = None,
     parallel_fetch: bool | None = None,
+    allow_duplicate_fields: bool = True,
 ) -> ImportSummary:
     """Generate and verify all candidates before replacing any output files.
 
@@ -626,13 +669,19 @@ def import_parts(
         tmp = Path(name)
         outputs: dict[Path, _Output] = {}
         batch_footprints: dict[tuple[Path, str], str] = {}
-        for output_path, kind, reader in (
-            (sch_path, "schlib", AltiumSchLib), (pcb_path, "pcblib", AltiumPcbLib),
-        ):
-            if output_path is not None:
-                state = _output(outputs, tmp, output_path, kind)
-                if state.current is not None:
-                    reader(state.current)
+        preflight_warnings: list[str] = []
+        reported_schlib_warnings: set[str] = set()
+        if sch_path is not None:
+            state = _output(outputs, tmp, sch_path, "schlib")
+            if state.current is not None:
+                _, preflight_warnings = load_schlib(
+                    state.current, allow_duplicate_fields=allow_duplicate_fields,
+                    work_dir=tmp, source_path=state.path,
+                )
+        if pcb_path is not None:
+            state = _output(outputs, tmp, pcb_path, "pcblib")
+            if state.current is not None:
+                AltiumPcbLib(state.current)
 
         need_3d = (export_libraries and embed_3d) or steps is not None
         use_parallel = (fetcher is None if parallel_fetch is None else bool(parallel_fetch)) and len(ids) > 1
@@ -651,6 +700,7 @@ def import_parts(
                 work = tmp / str(index)
                 work.mkdir()
                 outcome = PartOutcome(lcsc=cid)
+                schlib_warnings = preflight_warnings if index == 0 else []
                 try:
                     part = (
                         prefetch_futures[index].result()
@@ -681,6 +731,7 @@ def import_parts(
                             _output(outputs, tmp, sch, "schlib") if sch is not None else None,
                             _output(outputs, tmp, pcb, "pcblib") if pcb is not None else None,
                             on_conflict, batch_footprints, work, outcome,
+                            allow_duplicate_fields=allow_duplicate_fields, schlib_warnings=schlib_warnings,
                         )
                     elif require_3d and not downloaded:
                         raise ValueError(f"{cid} has no downloaded 3D STEP model")
@@ -703,6 +754,11 @@ def import_parts(
                     outcome.symbol_action = None
                     outcome.footprint_action = None
                     outcome.step_action = None
+                new_warnings = [
+                    warning for warning in schlib_warnings if warning not in reported_schlib_warnings
+                ]
+                reported_schlib_warnings.update(new_warnings)
+                outcome.warnings = list(dict.fromkeys([*outcome.warnings, *new_warnings]))
                 summary.outcomes.append(outcome)
                 if progress_callback is not None:
                     progress_callback(outcome)
@@ -756,6 +812,7 @@ def list_library(
     *,
     schlib_path: Path | str | None = None,
     pcblib_path: Path | str | None = None,
+    allow_duplicate_fields: bool = True,
 ) -> LibraryInventory:
     """Read native inventory metadata without changing either library."""
     if schlib_path is None and pcblib_path is None:
@@ -765,7 +822,7 @@ def list_library(
         pcblib_path=str(pcblib_path) if pcblib_path is not None else None,
     )
     if schlib_path is not None:
-        library = AltiumSchLib(Path(schlib_path))
+        library, inventory.warnings = load_schlib(Path(schlib_path), allow_duplicate_fields=allow_duplicate_fields)
         inventory.symbols = [
             {
                 "storage_key": symbol.name,

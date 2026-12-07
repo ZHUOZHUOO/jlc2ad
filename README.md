@@ -92,6 +92,8 @@ jlc2ad list --schlib .\Parts.SchLib --pcblib .\Parts.PcbLib --json
   - 带曲线的实心区域（`SOLIDREGION`）坚持**精确无损优先**（支持 SVG 隐式重复命令、双弧实心丝印标记以及任意方向/起点的圆头胶囊、L 形/U 形原生 `Track`）；无法精确映射的**非铜层**实心曲线自动回退至 `≤ 0.01 mm` 高精度多边形逼近（支持多子路径及内孔）并输出提示；**电气铜层曲线及 `npth`/常规 `cutout` 严格阻断**。
 - **冲突与原子写入安全**：
   - `--on-conflict skip`（默认）跳过已有符号、自动复用同名封装并链接新符号；`overwrite` 覆盖替换冲突项且保持其余符号、封装与嵌入 3D 字节无损；`error` 拦截冲突项。
+  - **历史 `.PcbLib` OLE 原始流级无损合并**：向已有 `.PcbLib` 追加或覆盖封装时，直接逐字节原样透传所有未改动历史封装的 OLE 子流、历史 3D 模型记录（含 Altium 中文文件名 `UNICODE=EXISTS` / GBK 记录）、GBK 中文封装名以及库级附加流（`EmbeddedFonts`、`PadViaLibrary`、`Textures`、`LayerKindMapping`、`FileVersionInfo` 等），绝不重序列化未改动老封装，并对所有保留流做逐字节 SHA-256 回读校验。
+  - **已有 `.SchLib` 重复字段兼容（默认开启）**：`import` 与 `list` 支持 `--allow-dup-fields` / `--no-allow-dup-fields`（桌面端右侧默认勾选），遇到老库记录中的重复字段（如 `LOCATION.Y_FRAC`）或非标准大小写变体时，在临时副本上按 Altium 原生规则（保留最后值）安全去重并输出日志告警，关闭后回到严格报错模式。
   - 所有库修改均在系统临时目录完成二进制回读校验后原子替换，默认不留 `.bak`（传 `--backup` 按需生成），且绝不残留缓存或中间文件。
 - **内置零配置样式**：符号 `Design Item ID` / `Lib Reference` 使用厂家型号，可见 `Comment`/`Value` 自动去除 `_C编号` 后缀；默认应用 `Times New Roman`、引脚 `10 pt`、仅将蓝字 `#0000FF` / `#000080` 替换为 `#880000`（可用 `--no-restyle` 关闭，或通过 `--style-config <json>` 自定义）。
 
@@ -123,7 +125,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m jlc2ad.gui --self-test
 ```
 
-测试套件包含 103 项离线回归与集成用例，基于 12 颗真实器件快照并通过 OpenCASCADE 在系统临时目录生成测试 STEP，完整覆盖搜索、预览、精确无损与非铜层曲面逼近、双节点竞速、封装叠加、合并事务、CLI 与 WebView2 自检。
+测试套件包含 116 项离线回归与集成用例，基于 12 颗真实器件快照并通过 OpenCASCADE 在系统临时目录生成测试 STEP，完整覆盖搜索、预览、精确无损与非铜层曲面逼近、双节点竞速、封装叠加、历史 `.PcbLib` OLE 无损合并、已有 `.SchLib` 重复字段兼容开关、合并事务、CLI 与 WebView2 自检。
 
 ### 自行构建 Windows 便携 EXE
 

@@ -486,6 +486,7 @@ class WorkbenchApi:
             require_3d = bool(options.get("require_3d", False))
             backup = bool(options.get("backup", False))
             restyle = bool(options.get("restyle", True))
+            allow_duplicate_fields = bool(options.get("allow_duplicate_fields", True))
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -522,6 +523,7 @@ class WorkbenchApi:
                     require_3d=require_3d,
                     backup=backup,
                     restyle=restyle,
+                    allow_duplicate_fields=allow_duplicate_fields,
                     fetcher=self._get_or_fetch_part,
                     progress_callback=on_progress,
                     parallel_fetch=True,
@@ -621,6 +623,7 @@ class WorkbenchApi:
     def list_targets(self, options: dict[str, Any]) -> dict[str, Any]:
         try:
             mode = str(options.get("mode") or "library")
+            allow_duplicate_fields = bool(options.get("allow_duplicate_fields", True))
             if mode == "directory":
                 raw_dir = str(options.get("out_dir") or "").strip()
                 if not raw_dir:
@@ -635,7 +638,9 @@ class WorkbenchApi:
                     pcb_arg = pcb if pcb.is_file() else None
                     if sch_arg is None and pcb_arg is None:
                         raise ValueError(f"目录中未找到 jlc2ad.SchLib 或 jlc2ad.PcbLib：{folder}")
-                    return {"ok": True, "data": [asdict(list_library(schlib_path=sch_arg, pcblib_path=pcb_arg))]}
+                    inventory = list_library(schlib_path=sch_arg, pcblib_path=pcb_arg,
+                                             allow_duplicate_fields=allow_duplicate_fields)
+                    return {"ok": True, "data": [asdict(inventory)]}
                 pairs: dict[str, dict[str, Path]] = {}
                 for path in sorted(folder.iterdir()):
                     if path.is_file() and path.suffix.casefold() in {".schlib", ".pcblib"}:
@@ -646,13 +651,19 @@ class WorkbenchApi:
                         pairs.setdefault(cid, {})[path.suffix.casefold()[1:] + "_path"] = path
                 if not pairs:
                     raise ValueError(f"目录中没有按立创 C 编号命名的库文件：{folder}")
-                return {"ok": True, "data": [asdict(list_library(**pair)) for pair in pairs.values()]}
+                inventories = [
+                    asdict(list_library(**pair, allow_duplicate_fields=allow_duplicate_fields))
+                    for pair in pairs.values()
+                ]
+                return {"ok": True, "data": inventories}
 
             schlib = str(options.get("schlib_path") or "").strip() or None
             pcblib = str(options.get("pcblib_path") or "").strip() or None
             if not schlib and not pcblib:
                 raise ValueError("请先填写或选择至少一个 .SchLib 或 .PcbLib 文件路径。")
-            return {"ok": True, "data": [asdict(list_library(schlib_path=schlib, pcblib_path=pcblib))]}
+            inventory = list_library(schlib_path=schlib, pcblib_path=pcblib,
+                                     allow_duplicate_fields=allow_duplicate_fields)
+            return {"ok": True, "data": [asdict(inventory)]}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -748,6 +759,9 @@ def _run_self_test() -> int:
             while time.monotonic() < deadline:
                 ready = window.evaluate_js("Boolean(window.__jlc2adReady)")
                 if ready:
+                    checked = window.evaluate_js('Boolean(document.querySelector("#opt-allow-dup-fields:checked"))')
+                    if not checked:
+                        raise RuntimeError("SchLib duplicate-field compatibility checkbox is missing or unchecked")
                     outcome["ready"] = True
                     break
                 time.sleep(0.05)
