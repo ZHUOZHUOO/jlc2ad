@@ -339,7 +339,7 @@ class SymbolImporter:
         )
 
     def text(self, location, text, color, angle=0, anchor="start", font=None):
-        angle = (-float(angle)) % 360
+        angle = (-float(angle or 0)) % 360
         if angle not in (0, 90, 180, 270):
             raise ValueError("Non-orthogonal text cannot be silently rotated")
         just = {
@@ -605,7 +605,7 @@ class SymbolImporter:
                 f[12],
                 f[5],
                 f[4],
-                f[14] or "start",
+                (f[14] if len(f) > 14 else "") or "start",
                 self.font(f[6], f[7], f[8] == "bold", f[9] == "italic"),
             )
         else:

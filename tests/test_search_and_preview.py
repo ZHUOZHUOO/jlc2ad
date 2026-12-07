@@ -98,6 +98,105 @@ class SearchChecks(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 search_parts(**kwargs)
 
+    def test_search_cleans_literal_null_footprint_and_3d_model(self):
+        from jlc2ad.search import _parse_item
+
+        null_item = _parse_item(
+            {
+                "title": "TEST-PART",
+                "attributes": {
+                    "Supplier Part": "C14663",
+                    "Manufacturer Part": "TEST-PART",
+                    "Supplier Footprint": "null",
+                    "3D Model": "null",
+                },
+            }
+        )
+        self.assertIsNotNone(null_item)
+        self.assertEqual(null_item.footprint, "")
+        self.assertEqual(null_item.model_uuid, "")
+        self.assertFalse(null_item.has_3d)
+
+        invalid_uid_item = _parse_item(
+            {
+                "title": "TEST-PART-2",
+                "attributes": {
+                    "Supplier Part": "C6186",
+                    "Manufacturer Part": "TEST-PART-2",
+                    "Supplier Footprint": "undefined",
+                    "3D Model": "not-a-32-char-uuid",
+                },
+            }
+        )
+        self.assertIsNotNone(invalid_uid_item)
+        self.assertEqual(invalid_uid_item.footprint, "")
+        self.assertEqual(invalid_uid_item.model_uuid, "")
+        self.assertFalse(invalid_uid_item.has_3d)
+
+    def test_truncated_gzip_is_retried_and_falls_back_in_fetch_and_search(self):
+        from jlc2ad.fetch import _download
+
+        payload = {
+            "success": True,
+            "result": {
+                "facets": {"lcsc": 1},
+                "lists": {
+                    "lcsc": [
+                        {
+                            "title": "R0603",
+                            "attributes": {
+                                "Supplier Part": "C25804",
+                                "Manufacturer Part": "0603WAF1002T5E",
+                            },
+                        }
+                    ]
+                },
+            },
+        }
+        valid_gz = gzip.compress(json.dumps(payload).encode("utf-8"))
+        truncated_gz = valid_gz[:-8]
+
+        class GzipResponse(BytesIO):
+            headers = {"Content-Encoding": "gzip"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        # 1) search_parts catches EOFError on truncated gzip and falls back to pro.easyeda.com
+        def fake_search_open(req, *, timeout):
+            if "pro.lceda.cn" in req.full_url:
+                return GzipResponse(truncated_gz)
+            return GzipResponse(valid_gz)
+
+        with patch("jlc2ad.search.urlopen", side_effect=fake_search_open):
+            res = search_parts("C25804", retries=0)
+        self.assertEqual(res.source_host, "pro.easyeda.com")
+        self.assertEqual([i.lcsc for i in res.items], ["C25804"])
+
+        # 2) fetch._download retries on truncated gzip EOFError and succeeds on next attempt
+        attempts = []
+
+        def fake_fetch_open(req, *, timeout):
+            attempts.append(req.full_url)
+            if len(attempts) == 1:
+                return GzipResponse(truncated_gz)
+            return GzipResponse(valid_gz)
+
+        with (
+            patch("jlc2ad.fetch.urlopen", side_effect=fake_fetch_open),
+            patch("jlc2ad.fetch.time.sleep"),
+        ):
+            decoded = _download("https://lceda.cn/test", timeout=5, retries=1, decode=json.loads)
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(decoded["success"])
+
+        with patch("jlc2ad.fetch.urlopen", side_effect=lambda req, *, timeout: GzipResponse(truncated_gz)):
+            with self.assertRaises(RuntimeError):
+                _download("https://lceda.cn/test", timeout=5, retries=0, decode=json.loads)
+
 
 class PreviewChecks(unittest.TestCase):
     def setUp(self):
@@ -499,6 +598,48 @@ class PreviewChecks(unittest.TestCase):
                 fetched = bridge._get_or_fetch_part("C55223571", include_3d=True)
                 self.assertTrue(fetched.models and fetched.models[0].step_bytes == step)
         self.assertEqual(len(step_calls), 1)
+
+    def test_preview_3d_handles_empty_and_invalid_transform_fields(self):
+        from jlc2ad.preview import _build_preview_3d
+
+        obj_bytes = (
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n"
+            "v -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\n"
+            "f 1 2 3 4\nf 5 6 7 8\n"
+        ).encode("utf-8")
+        part = fixture_part("C14663", include_3d=False)
+
+        # Empty-string or None transform attributes should fall back to defaults cleanly
+        for transform in (
+            {"c_rotation": "", "c_origin": "", "z": ""},
+            {"c_rotation": None, "c_origin": None, "z": None},
+        ):
+            with self.subTest(transform=transform):
+                warnings: list[str] = []
+                model = FetchedModel(
+                    uuid="924855fbee124373aca2847225ada6c2",
+                    source_transform=transform,
+                    status="downloaded",
+                    obj_bytes=obj_bytes,
+                )
+                model_3d, ok_count = _build_preview_3d(part, [], self.root, warnings, models=[model])
+                self.assertEqual(ok_count, 1)
+                self.assertIsNotNone(model_3d)
+                self.assertEqual(warnings, [])
+
+        # Non-convertible type in z must be caught as TypeError -> warning instead of crash
+        warnings = []
+        bad_model = FetchedModel(
+            uuid="924855fbee124373aca2847225ada6c2",
+            source_transform={"c_rotation": "0,0,0", "c_origin": "0,0", "z": {"bad": 1}},
+            status="downloaded",
+            obj_bytes=obj_bytes,
+        )
+        model_3d, ok_count = _build_preview_3d(part, [], self.root, warnings, models=[bad_model])
+        self.assertIsNone(model_3d)
+        self.assertEqual(ok_count, 0)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("preview failed", warnings[0])
 
 
 if __name__ == "__main__":

@@ -24,12 +24,24 @@ from .schematic import SymbolImporter, linear_path, numbers, pairs, source_color
 from .style import apply_symbol_style
 
 
+_SVG_TOKEN_RE = re.compile(r"[A-Za-z]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?")
+
+
 def circular_arc(path, origin):
     """SVG endpoint arc -> native counterclockwise circle arc, no tessellation."""
-    if not re.fullmatch(r"\s*M[^A-Za-z]+A[^A-Za-z]+\s*", path):
+    if _SVG_TOKEN_RE.sub("", path).strip(" ,\t\n\r"):
         raise ValueError("Only single absolute circular SVG arcs are supported")
-    n = numbers(path)
-    if len(n) != 9:
+    tokens = _SVG_TOKEN_RE.findall(path)
+    cmds = [token for token in tokens if token.isalpha()]
+    if (
+        cmds != ["M", "A"]
+        or tokens[0] != "M"
+        or tokens[-1].isalpha()
+        or tokens.index("A") <= 1
+    ):
+        raise ValueError("Only single absolute circular SVG arcs are supported")
+    n = [float(token) for token in tokens if not token.isalpha()]
+    if len(n) != 9 or tokens.index("A") != 3:
         raise ValueError("Malformed SVG arc")
     x1, y1, rx, ry, tilt, large, sweep, x2, y2 = n
     if abs(rx - ry) > 1e-4 or rx <= 0 or large not in (0, 1) or sweep not in (0, 1):
@@ -51,12 +63,20 @@ def circular_arc(path, origin):
 
 def filled_arc_disks(path, origin):
     """Exactly preserve the union enclosed by two matching major circle arcs."""
-    if not re.fullmatch(
-        r"\s*M[^A-Za-z]+A[^A-Za-z]+(?:A[^A-Za-z]+)?[Zz]\s*", path
+    if _SVG_TOKEN_RE.sub("", path).strip(" ,\t\n\r"):
+        raise ValueError("Unsupported curved solid; expected a closed two-arc marker")
+    tokens = _SVG_TOKEN_RE.findall(path)
+    cmds = [token for token in tokens if token.isalpha()]
+    cmd_indices = [idx for idx, token in enumerate(tokens) if token.isalpha()]
+    if (
+        cmds not in (["M", "A", "Z"], ["M", "A", "z"], ["M", "A", "A", "Z"], ["M", "A", "A", "z"])
+        or cmd_indices[0] != 0
+        or cmd_indices[-1] != len(tokens) - 1
+        or any(b - a <= 1 for a, b in zip(cmd_indices, cmd_indices[1:]))
     ):
         raise ValueError("Unsupported curved solid; expected a closed two-arc marker")
-    n = numbers(path)
-    if len(n) != 16:
+    n = [float(token) for token in tokens if not token.isalpha()]
+    if len(n) != 16 or cmd_indices[1] != 3 or (len(cmd_indices) == 4 and cmd_indices[2] != 11):
         raise ValueError("Malformed two-arc marker")
     start, first, second = n[:2], n[2:9], n[9:16]
     if (

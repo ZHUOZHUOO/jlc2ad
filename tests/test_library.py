@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from hashlib import sha256
+import os
 from pathlib import Path
 import struct
 from tempfile import TemporaryDirectory
@@ -10,11 +11,16 @@ from unittest.mock import patch
 
 import altium_monkey as altium
 from altium_monkey.altium_ole import AltiumOleFile, AltiumOleWriter
+from altium_monkey.altium_pcblib_sections import PcbLibComponentParamsToc
 from altium_monkey.altium_sch_auxiliary_codec import encode_auxiliary_stream
 
 from jlc2ad.library import import_parts, inspect_parts, list_library
 from jlc2ad.models import StyleProfile
-from jlc2ad.pcblib_merge import read_pcblib_footprint_names
+from jlc2ad.pcblib_merge import (
+    _parse_toc_lines,
+    merge_pcblib_raw,
+    read_pcblib_footprint_names,
+)
 from jlc2ad.schlib_compat import load_schlib
 from test_fixtures import fixture_part, make_step_box
 
@@ -781,3 +787,131 @@ class LibraryTransactions(unittest.TestCase):
         with AltiumOleFile(str(self.pcb)) as ole:
             mcount = struct.unpack("<I", ole.openstream(["Library", "Models", "Header"])[:4])[0]
         self.assertEqual(mcount, 3)
+
+    def test_merge_with_restyle_false_syncs_new_fonts_into_existing_schlib(self):
+        self._seed_schlib("C14663", restyle=True)
+        before_sch = altium.AltiumSchLib(self.sch)
+        old_pins = _pin_styles(before_sch, before_sch.symbols[0])
+
+        summary = import_parts(
+            "C6186",
+            schlib_path=self.sch,
+            fetcher=self._fetch,
+            embed_3d=False,
+            restyle=False,
+        )
+        self._ok(summary)
+        reloaded = altium.AltiumSchLib(self.sch)
+        self.assertEqual([s.name for s in reloaded.symbols], ["C14663", "C6186"])
+        self.assertEqual(_pin_styles(reloaded, reloaded.symbols[0]), old_pins)
+        self.assertTrue(reloaded._header_table_coherent)
+        self.assertGreaterEqual(len(reloaded.font_manager.fonts), len(before_sch.font_manager.fonts))
+
+    def test_pcblib_merge_handles_multichunk_singlechunk_and_empty_toc_without_duplicates(self):
+        # 1) Multi-chunk per-footprint TOC produced by AltiumPcbLib.save()
+        base_multi = self.root / "multi.PcbLib"
+        lib = altium.AltiumPcbLib()
+        lib.add_footprint("FP1")
+        lib.add_footprint("FP2")
+        lib.save(base_multi)
+
+        incoming_fp2 = self.root / "in_fp2.PcbLib"
+        in_lib = altium.AltiumPcbLib()
+        fp2_new = in_lib.add_footprint("FP2")
+        fp2_new.description = "updated-fp2"
+        in_lib.save(incoming_fp2)
+
+        merged_multi = self.root / "merged_multi.PcbLib"
+        merge_pcblib_raw(base_multi, incoming_fp2, merged_multi, removed_name="FP2")
+        with AltiumOleFile(str(merged_multi)) as ole:
+            toc_raw = ole.openstream(["Library", "ComponentParamsTOC", "Data"])
+        parsed_toc = PcbLibComponentParamsToc.from_bytes(toc_raw)
+        self.assertEqual([entry.name for entry in parsed_toc.entries], ["FP1", "FP2"])
+        lines, _, _, multi_chunk, trailing = _parse_toc_lines(toc_raw)
+        self.assertTrue(multi_chunk)
+        self.assertEqual(trailing, b"")
+        self.assertEqual(len(lines), 2)
+
+        # 2) Altium native single-chunk \r\n TOC stream
+        base_single = self.root / "single.PcbLib"
+        with AltiumOleFile(str(base_multi)) as ole:
+            clsid = bytes(ole.root.clsid)
+            streams = {"/".join(e): ole.openstream(e) for e in ole.listdir(streams=True, storages=False)}
+        single_body = (
+            b"Name=FP1|Pad Count=0|Height=0|Description=orig1\r\n"
+            b"Name=FP2|Pad Count=0|Height=0|Description=orig2\r\n\x00"
+        )
+        streams["Library/ComponentParamsTOC/Data"] = struct.pack("<I", len(single_body)) + single_body
+        writer = AltiumOleWriter(clsid=clsid)
+        for path, payload in streams.items():
+            writer.add_stream(path, payload)
+        writer.write(base_single)
+
+        merged_single = self.root / "merged_single.PcbLib"
+        merge_pcblib_raw(base_single, incoming_fp2, merged_single, removed_name="FP2")
+        with AltiumOleFile(str(merged_single)) as ole:
+            single_toc_raw = ole.openstream(["Library", "ComponentParamsTOC", "Data"])
+        lines, ended_crlf, had_nul, multi_chunk, trailing = _parse_toc_lines(single_toc_raw)
+        self.assertFalse(multi_chunk)
+        self.assertTrue(ended_crlf)
+        self.assertTrue(had_nul)
+        self.assertEqual(trailing, b"")
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].startswith(b"Name=FP1|"))
+        self.assertTrue(lines[1].startswith(b"Name=FP2|"))
+
+        # 3) Empty b"" TOC stream must not raise ValueError
+        base_empty_toc = self.root / "empty_toc.PcbLib"
+        streams["Library/ComponentParamsTOC/Data"] = b""
+        writer = AltiumOleWriter(clsid=clsid)
+        for path, payload in streams.items():
+            writer.add_stream(path, payload)
+        writer.write(base_empty_toc)
+
+        incoming_fp3 = self.root / "in_fp3.PcbLib"
+        in_lib3 = altium.AltiumPcbLib()
+        in_lib3.add_footprint("FP3")
+        in_lib3.save(incoming_fp3)
+
+        merged_empty = self.root / "merged_empty.PcbLib"
+        merge_pcblib_raw(base_empty_toc, incoming_fp3, merged_empty)
+        with AltiumOleFile(str(merged_empty)) as ole:
+            empty_merged_toc = ole.openstream(["Library", "ComponentParamsTOC", "Data"])
+        lines, _, _, _, trailing = _parse_toc_lines(empty_merged_toc)
+        self.assertEqual(trailing, b"")
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith(b"Name=FP3|"))
+
+    def test_libadditional_duplicate_field_is_repaired_and_reports_cli_hint_when_strict(self):
+        self._seed_schlib()
+        old = _schlib_streams(self.sch)
+        dirty_libadd = _libadditional_frame(old["FileHeader"], 0).replace(
+            b"|Weight=0", b"|weight=0|Weight=0", 1
+        )
+        # Recompute frame length prefix after replacing bytes
+        dirty_payload = dirty_libadd[4:]
+        _replace_schlib_streams(self.sch, {"LibAdditional": _text_frame(dirty_payload)})
+        before = self._snapshots()
+
+        with self.assertRaisesRegex(ValueError, "(?i)duplicate field") as failed:
+            load_schlib(self.sch, allow_duplicate_fields=False, work_dir=self.root)
+        self._assert_schlib_diagnostic(str(failed.exception), "LibAdditional", 0)
+        self.assertIn("--no-allow-dup-fields", str(failed.exception))
+        self.assertEqual(self._snapshots(), before)
+
+        repaired, warnings = load_schlib(self.sch, allow_duplicate_fields=True, work_dir=self.root)
+        self.assertEqual(len(warnings), 1, warnings)
+        self._assert_schlib_diagnostic(warnings[0], "LibAdditional", 0)
+        self.assertEqual([s.name for s in repaired.symbols], ["C14663"])
+
+        summary = import_parts("C6186", schlib_path=self.sch, fetcher=self._fetch, embed_3d=False)
+        self._ok(summary)
+        self.assertEqual(list_library(schlib_path=self.sch, allow_duplicate_fields=False).warnings, [])
+
+    def test_publish_succeeds_even_when_stale_pid_tmp_file_exists(self):
+        stale = self.sch.with_name(f"{self.sch.name}.{os.getpid()}.jlc2adtmp")
+        stale.write_bytes(b"leftover")
+        summary = import_parts("C14663", schlib_path=self.sch, fetcher=self._fetch, embed_3d=False)
+        self._ok(summary)
+        self.assertTrue(self.sch.exists())
+        self.assertEqual(stale.read_bytes(), b"leftover")

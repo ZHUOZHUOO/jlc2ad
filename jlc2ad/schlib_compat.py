@@ -24,7 +24,7 @@ from altium_monkey.altium_schlib_container import (
 
 
 _LIMITS = _SchLibReadLimits()
-_ROOT_TEXT_STREAMS = {"fileheader", "sectionkeys"}
+_ROOT_TEXT_STREAMS = {"fileheader", "sectionkeys", "libadditional"}
 _COMPONENT_FIELD_SPELLINGS = {
     "uniqueid": "UniqueID",
     "partcount": "PartCount",

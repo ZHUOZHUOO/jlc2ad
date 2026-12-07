@@ -202,27 +202,60 @@ def _parse_models_data(
     return records, models_data[offset:]
 
 
-def _parse_toc_lines(toc_data: bytes) -> tuple[list[bytes], bool, bool, bytes]:
-    """Return (raw_lines, ended_with_crlf, ended_with_nul, trailing_after_prefix)."""
+def _parse_toc_lines(toc_data: bytes) -> tuple[list[bytes], bool, bool, bool, bytes]:
+    """Return (raw_lines, ended_with_crlf, ended_with_nul, multi_chunk, trailing_bytes)."""
+    if not toc_data:
+        return [], True, True, False, b""
     if len(toc_data) < 4:
         raise ValueError("Invalid PcbLib ComponentParamsTOC/Data stream")
-    prefix_len = struct.unpack("<I", toc_data[0:4])[0]
-    end = 4 + prefix_len
-    if end > len(toc_data):
-        raise ValueError("Invalid PcbLib ComponentParamsTOC/Data stream: truncated body")
-    body = toc_data[4:end]
-    trailing = toc_data[end:]
-    had_nul = body.endswith(b"\x00")
-    if had_nul:
-        body = body[:-1]
-    ended_crlf = body.endswith(b"\r\n")
-    lines = [line for line in body.split(b"\r\n") if line]
-    return lines, ended_crlf, had_nul, trailing
+    offset = 0
+    lines: list[bytes] = []
+    chunk_count = 0
+    ended_crlf = False
+    had_nul = False
+    while offset + 4 <= len(toc_data):
+        chunk_len = struct.unpack("<I", toc_data[offset : offset + 4])[0]
+        end = offset + 4 + chunk_len
+        if end > len(toc_data):
+            raise ValueError("Invalid PcbLib ComponentParamsTOC/Data stream: truncated body")
+        body = toc_data[offset + 4 : end]
+        chunk_had_nul = body.endswith(b"\x00")
+        if chunk_had_nul:
+            body = body[:-1]
+        chunk_ended_crlf = body.endswith(b"\r\n")
+        if chunk_count == 0:
+            ended_crlf = chunk_ended_crlf
+            had_nul = chunk_had_nul
+        else:
+            ended_crlf = ended_crlf or chunk_ended_crlf
+            had_nul = had_nul or chunk_had_nul
+        lines.extend(line for line in body.split(b"\r\n") if line)
+        chunk_count += 1
+        offset = end
+    return lines, ended_crlf, had_nul, chunk_count > 1, toc_data[offset:]
 
 
 def _serialize_toc_lines(
-    lines: list[bytes], ended_crlf: bool, had_nul: bool, trailing: bytes
+    lines: list[bytes],
+    ended_crlf: bool,
+    had_nul: bool,
+    multi_chunk: bool,
+    trailing: bytes,
 ) -> bytes:
+    if multi_chunk:
+        buf = bytearray()
+        for line in lines:
+            body = line
+            if ended_crlf:
+                body += b"\r\n"
+            if had_nul:
+                body += b"\x00"
+            buf.extend(struct.pack("<I", len(body)))
+            buf.extend(body)
+        buf.extend(trailing)
+        return bytes(buf)
+    if not lines and not trailing:
+        return b""
     body = b"\r\n".join(lines)
     if lines and ended_crlf:
         body += b"\r\n"
@@ -444,7 +477,9 @@ def merge_pcblib_raw(
     in_toc_key = _find_stream_key(incoming.streams, "Library/ComponentParamsTOC/Data")
     new_toc_data: bytes | None = None
     if ex_toc_key is not None:
-        lines, ended_crlf, had_nul, toc_trailing = _parse_toc_lines(existing.streams[ex_toc_key])
+        lines, ended_crlf, had_nul, multi_chunk, toc_trailing = _parse_toc_lines(
+            existing.streams[ex_toc_key]
+        )
         kept_lines = [
             line
             for line in lines
@@ -452,9 +487,11 @@ def merge_pcblib_raw(
             or (_toc_line_name(line) or "").casefold() != removed_folded
         ]
         if in_toc_key is not None:
-            in_lines, _, _, _ = _parse_toc_lines(incoming.streams[in_toc_key])
+            in_lines, _, _, _, _ = _parse_toc_lines(incoming.streams[in_toc_key])
             kept_lines.extend(in_lines)
-        new_toc_data = _serialize_toc_lines(kept_lines, ended_crlf, had_nul, toc_trailing)
+        new_toc_data = _serialize_toc_lines(
+            kept_lines, ended_crlf, had_nul, multi_chunk, toc_trailing
+        )
 
     # 8. Assemble new OLE container preserving every untouched storage & stream verbatim
     writer = AltiumOleWriter(clsid=existing.clsid)
