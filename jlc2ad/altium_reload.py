@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -367,12 +368,26 @@ def _status_flag(value: str) -> bool | None:
     return {"1": True, "0": False, "true": True, "false": False}.get(value.casefold())
 
 
+def _cleanup_temp_dir(path: Path, *, attempts: int = 5, delay_seconds: float = 0.05) -> None:
+    """Best-effort cleanup that tolerates brief Windows file locks without masking results."""
+    for attempt in range(attempts):
+        if not path.exists():
+            return
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if attempt + 1 < attempts:
+                time.sleep(delay_seconds)
+
+
 def compile_and_reload_in_altium(
     libpkg_path: Path | str,
     target_intlib_path: Path | str,
     x2_exe_path: Path | str,
     *,
     expected_component_count: int | None = None,
+    min_output_mtime_ns: int | None = None,
     timeout_seconds: float = 60.0,
     runner: Callable[[list[str], Path], None] | None = None,
 ) -> AltiumReloadResult:
@@ -390,39 +405,51 @@ def compile_and_reload_in_altium(
     before = target.stat()
     before_sha256 = _sha256(target)
 
-    with tempfile.TemporaryDirectory(prefix="jlc2ad_altium_") as temp:
+    with tempfile.TemporaryDirectory(prefix="jlc2ad_altium_", ignore_cleanup_errors=True) as temp:
         work_dir = Path(temp)
-        config = work_dir / "cfg.txt"
-        script = work_dir / "reload.pas"
-        status_path = work_dir / "status.txt"
-        config.write_bytes(BOM_UTF16_LE + f"{libpkg}\r\n{target}\r\n".encode("utf-16-le"))
-        script.touch()
-        routed_script = _short_path(script)
-        pascal = _make_delphi_script(routed_script.with_name(config.name), routed_script.with_name(status_path.name))
-        script.write_text(pascal, encoding="ascii")
-        command = [
-            str(x2_exe_path),
-            f"-RScriptingSystem:RunScriptFile(FileName={routed_script}|ProcName={_SCRIPT_PROCEDURE})",
-        ]
-        deadline = time.monotonic() + timeout_seconds
-        process = None
         try:
-            if runner is None:
-                process = subprocess.Popen(
-                    command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+            config = work_dir / "cfg.txt"
+            script = work_dir / "reload.pas"
+            status_path = work_dir / "status.txt"
+            config.write_bytes(BOM_UTF16_LE + f"{libpkg}\r\n{target}\r\n".encode("utf-16-le"))
+            script.touch()
+            routed_script = _short_path(script)
+            routed_script_str = str(routed_script)
+            if ")" in routed_script_str or "|" in routed_script_str:
+                raise PermissionError(
+                    "Temporary script path contains ')' or '|', which breaks Altium's "
+                    f"-RScriptingSystem:RunScriptFile argument (8.3 short paths may be disabled): {routed_script_str}"
                 )
-            else:
-                runner(command, work_dir)
-            status = _wait_for_status(status_path, deadline, process)
+            pascal = _make_delphi_script(
+                routed_script.with_name(config.name),
+                routed_script.with_name(status_path.name),
+            )
+            script.write_text(pascal, encoding="ascii")
+            command = [
+                str(x2_exe_path),
+                f"-RScriptingSystem:RunScriptFile(FileName={routed_script_str}|ProcName={_SCRIPT_PROCEDURE})",
+            ]
+            deadline = time.monotonic() + timeout_seconds
+            process = None
+            try:
+                if runner is None:
+                    process = subprocess.Popen(
+                        command,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                else:
+                    runner(command, work_dir)
+                status = _wait_for_status(status_path, deadline, process)
+            finally:
+                if process is not None:
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
         finally:
-            if process is not None:
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
+            _cleanup_temp_dir(work_dir)
 
     result_code, _, details = status.partition("|")
     if result_code != "OK" or "\n" in status:
@@ -440,9 +467,23 @@ def compile_and_reload_in_altium(
     if not stat.S_ISREG(after.st_mode) or after.st_size <= 0:
         raise PermissionError(f"Altium did not write a non-empty integrated library: {target}")
 
+    if expected_component_count is not None and count >= 0 and count != expected_component_count:
+        raise PermissionError(
+            f"Altium compiled {count} component(s) instead of the expected {expected_component_count} "
+            f"(an edited .SchLib may be open with stale in-memory contents in Altium — close or reload "
+            f"the .SchLib in Altium and retry): {target}"
+        )
+
     changed = (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size)
-    count_confirmed = count > 0 and count == expected_component_count
+    not_stale = min_output_mtime_ns is None or after.st_mtime_ns >= min_output_mtime_ns
+    count_confirmed = count > 0 and count == expected_component_count and not_stale
     if not changed and _sha256(target) == before_sha256 and not count_confirmed:
+        if count > 0 and count == expected_component_count and not not_stale:
+            raise PermissionError(
+                f"Altium reported success but the integrated library did not change and remains older than "
+                f"its source files (stale output; an edited .SchLib may be open with stale in-memory contents "
+                f"in Altium or compile was skipped): {target}"
+            )
         raise PermissionError(
             f"Altium reported success but the integrated library did not change and the live component count "
             f"did not confirm the expected output (expected {expected_component_count}, reported {count}): {target}"

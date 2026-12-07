@@ -820,12 +820,25 @@ class WorkbenchApi:
             except Exception as exc:
                 raw_msg = str(exc) or type(exc).__name__
                 winerr = getattr(exc, "winerror", None)
+                raw_lower = raw_msg.casefold()
+                is_stale_schlib = (
+                    "instead of the expected" in raw_lower
+                    or "stale in-memory" in raw_lower
+                    or "stale output" in raw_lower
+                )
                 is_lock = (
                     isinstance(exc, PermissionError)
                     or winerr in (5, 32, 33)
-                    or "locked by another process" in raw_msg.casefold()
+                    or "locked by another process" in raw_lower
                 )
-                if is_lock:
+                if is_stale_schlib:
+                    err_msg = (
+                        "Altium Designer 热重编后的器件数或产物与磁盘库不一致"
+                        "（可能正以旧内存内容打开着 .SchLib）。"
+                        "请在 Altium Designer 中关闭或重新加载已打开的 .SchLib 后重试。"
+                        f"{raw_msg}"
+                    )
+                elif is_lock:
                     err_msg = "目标 .IntLib 文件无法覆盖。"
                     if not altium_reload:
                         err_msg += (

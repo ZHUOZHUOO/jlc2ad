@@ -2020,6 +2020,8 @@
   }
 
   async function initApp() {
+    if (window.__jlc2adInitStarted) return;
+    window.__jlc2adInitStarted = true;
     bindEvents();
     viewer3d.init();
     const bridge = api();

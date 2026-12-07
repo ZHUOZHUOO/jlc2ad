@@ -119,7 +119,7 @@ def _canonical_path(path: Path | str) -> Path:
             return parent.resolve() / candidate.name
     except OSError:
         pass
-    return candidate.absolute()
+    return Path(os.path.abspath(candidate))
 
 
 def _norm_path_key(path: Path | str) -> str:
@@ -1101,6 +1101,21 @@ def _is_windows_lock_error(exc: OSError) -> bool:
     return getattr(exc, "winerror", None) in _WINDOWS_LOCK_ERRORS
 
 
+def _files_identical(path_a: Path, path_b: Path) -> bool:
+    try:
+        stat_a = path_a.stat()
+        stat_b = path_b.stat()
+    except OSError:
+        return False
+    if stat_a.st_size != stat_b.st_size:
+        return False
+    try:
+        with path_a.open("rb") as fa, path_b.open("rb") as fb:
+            return hashlib.file_digest(fa, "sha256").digest() == hashlib.file_digest(fb, "sha256").digest()
+    except OSError:
+        return False
+
+
 def _reload_locked_intlib(
     target: Path,
     info: LibPkgInfo,
@@ -1108,6 +1123,7 @@ def _reload_locked_intlib(
     *,
     enabled: bool,
     expected_components: int,
+    min_output_mtime_ns: int | None = None,
 ) -> altium_reload_api.AltiumReloadResult:
     winerr = getattr(lock_error, "winerror", None)
     code = f" (WinError {winerr})" if winerr is not None else ""
@@ -1138,12 +1154,21 @@ def _reload_locked_intlib(
         reason = "Altium live reload requires every locking process to be an identified Altium Designer instance."
     elif not lockers:
         reason = "Could not resolve a running Altium Designer executable (X2.exe or DXP.exe)."
+    elif len({process.pid for process in lockers}) > 1:
+        reason = (
+            "Multiple Altium Designer instances are locking the .IntLib. "
+            "Close extra Altium Designer instances so only one locks the library and retry."
+        )
     else:
         exe_path = lockers[0].exe_path
         assert exe_path is not None
         try:
             return altium_reload_api.compile_and_reload_in_altium(
-                Path(info.libpkg_path), target, exe_path, expected_component_count=expected_components,
+                Path(info.libpkg_path),
+                target,
+                exe_path,
+                expected_component_count=expected_components,
+                min_output_mtime_ns=min_output_mtime_ns,
             )
         except OSError as exc:
             raise PermissionError(
@@ -1163,6 +1188,7 @@ def _publish_intlib(
     info: LibPkgInfo,
     altium_reload: bool,
     expected_components: int,
+    min_output_mtime_ns: int | None = None,
 ) -> tuple[str | None, altium_reload_api.AltiumReloadResult | None]:
     backup_path: Path | None = None
     reload_result = None
@@ -1181,10 +1207,15 @@ def _publish_intlib(
                     raise
                 pending.unlink(missing_ok=True)
                 reload_result = _reload_locked_intlib(
-                    target, info, exc, enabled=altium_reload, expected_components=expected_components,
+                    target,
+                    info,
+                    exc,
+                    enabled=altium_reload,
+                    expected_components=expected_components,
+                    min_output_mtime_ns=min_output_mtime_ns,
                 )
         except BaseException:
-            if backup_path is not None:
+            if backup_path is not None and _files_identical(target, backup_path):
                 backup_path.unlink(missing_ok=True)
             raise
         finally:
@@ -1315,9 +1346,22 @@ def compile_intlib(
         )
 
         # 5. Atomically publish, or let the running Altium replace its locked output.
+        source_paths = [
+            Path(info.libpkg_path),
+            *(Path(p) for p in info.schlib_paths),
+            *(Path(p) for p in info.pcblib_paths),
+        ]
+        source_mtimes = [src.stat().st_mtime_ns for src in source_paths if src.is_file()]
+        min_output_mtime_ns = max(source_mtimes) if source_mtimes else None
+
         backup_path, reload_result = _publish_intlib(
-            staged_path, target_path, backup=backup, info=info,
-            altium_reload=altium_reload, expected_components=len(components),
+            staged_path,
+            target_path,
+            backup=backup,
+            info=info,
+            altium_reload=altium_reload,
+            expected_components=len(components),
+            min_output_mtime_ns=min_output_mtime_ns,
         )
         output_size = reload_result.output_size_bytes if reload_result else target_path.stat().st_size
         if reload_result and reload_result.restored is False:

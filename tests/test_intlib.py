@@ -9,10 +9,11 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zlib
 
 from altium_monkey.altium_intlib import AltiumIntLib
@@ -189,6 +190,151 @@ class AltiumReloadTests(unittest.TestCase):
         with self.assertRaisesRegex(PermissionError, "refresh_libraries"):
             self._run(runner, expected_component_count=1)
 
+    def test_component_count_mismatch_fails_even_when_output_changed(self):
+        for reported in (12, 0):
+            def runner(_command, work_dir):
+                self.output.write_bytes(f"stale compile {reported}".encode("ascii"))
+                (work_dir / "status.txt").write_bytes(
+                    f"OK|wasOpen=1|count={reported}|restored=1\r\n".encode("ascii")
+                )
+
+            with self.subTest(reported=reported):
+                with self.assertRaisesRegex(
+                    PermissionError,
+                    rf"compiled {reported} component\(s\) instead of the expected 13.*\.SchLib.*close or reload",
+                ):
+                    self._run(runner, expected_component_count=13)
+
+        # Unknown live count (-1) still accepts a genuinely rewritten output.
+        def runner_unknown_count(_command, work_dir):
+            self.output.write_bytes(b"rewritten with unknown live count")
+            (work_dir / "status.txt").write_bytes(b"OK|wasOpen=0|count=-1|restored=1\r\n")
+
+        result = self._run(runner_unknown_count, expected_component_count=13)
+        self.assertIsNone(result.component_count)
+        self.assertEqual(result.output_size_bytes, len(b"rewritten with unknown live count"))
+
+    def test_unchanged_output_rejects_stale_mtime_but_allows_up_to_date_noop(self):
+        base_mtime = self.output.stat().st_mtime_ns
+
+        def noop_runner(_command, work_dir):
+            (work_dir / "status.txt").write_bytes(b"OK|wasOpen=1|count=2|restored=1\r\n")
+
+        # Stale unchanged output (source newer than output) must fail closed.
+        with self.assertRaisesRegex(PermissionError, r"older than its source files.*stale output"):
+            self._run(
+                noop_runner,
+                expected_component_count=2,
+                min_output_mtime_ns=base_mtime + 1_000_000_000,
+            )
+
+        # Up-to-date locked no-op (output >= source mtime) passes cleanly.
+        for min_mtime in (base_mtime, base_mtime - 1_000_000_000):
+            with self.subTest(min_mtime=min_mtime):
+                result = self._run(
+                    noop_runner,
+                    expected_component_count=2,
+                    min_output_mtime_ns=min_mtime,
+                )
+                self.assertEqual(result.component_count, 2)
+
+        # If Altium actually rewrote the target, stale pre-compile mtime does not block success.
+        def rewrite_runner(_command, work_dir):
+            self.output.write_bytes(b"freshly compiled bytes")
+            (work_dir / "status.txt").write_bytes(b"OK|wasOpen=0|count=2|restored=1\r\n")
+
+        rewritten = self._run(
+            rewrite_runner,
+            expected_component_count=2,
+            min_output_mtime_ns=base_mtime + 1_000_000_000,
+        )
+        self.assertEqual(rewritten.output_size_bytes, len(b"freshly compiled bytes"))
+
+    def test_temp_dir_cleanup_retries_and_never_masks_result_or_timeout(self):
+        real_rmtree = shutil.rmtree
+        existing_attempts = 0
+
+        def flaky_rmtree(path, *args, **kwargs):
+            nonlocal existing_attempts
+            if Path(path).exists():
+                existing_attempts += 1
+                if existing_attempts < 3:
+                    raise _windows_lock_error(32)
+            return real_rmtree(path, *args, **kwargs)
+
+        def ok_runner(_command, work_dir):
+            self.output.write_bytes(b"reloaded despite transient lock")
+            (work_dir / "status.txt").write_bytes(b"OK|wasOpen=0|count=1|restored=1\r\n")
+
+        with (
+            patch.object(altium_reload.shutil, "rmtree", side_effect=flaky_rmtree),
+            patch.object(altium_reload.time, "sleep"),
+        ):
+            result = self._run(ok_runner, expected_component_count=1)
+        self.assertEqual(result.component_count, 1)
+        self.assertEqual(existing_attempts, 3)
+        self.assertFalse(self.run_dirs[-1].exists())
+
+        # Persistent WinError 32 during cleanup (real open file handle on Windows) must never
+        # mask a completed reload or a TimeoutError.
+        locked_dirs: list[Path] = []
+        open_handles = []
+
+        def hold_lock(work_dir: Path) -> None:
+            locked_dirs.append(work_dir)
+            open_handles.append((work_dir / "reload.pas").open("rb"))
+
+        try:
+            with patch.object(altium_reload.time, "sleep"):
+                ok_result = compile_and_reload_in_altium(
+                    self.pkg,
+                    self.output,
+                    self.exe,
+                    expected_component_count=1,
+                    runner=lambda cmd, work_dir: (hold_lock(work_dir), ok_runner(cmd, work_dir)),
+                )
+                self.assertEqual(ok_result.component_count, 1)
+
+                with self.assertRaises(TimeoutError):
+                    compile_and_reload_in_altium(
+                        self.pkg,
+                        self.output,
+                        self.exe,
+                        expected_component_count=1,
+                        timeout_seconds=0.02,
+                        runner=lambda _cmd, work_dir: hold_lock(work_dir),
+                    )
+                if os.name == "nt":
+                    self.assertTrue(all(d.exists() for d in locked_dirs))
+        finally:
+            for handle in open_handles:
+                handle.close()
+            for directory in locked_dirs:
+                real_rmtree(directory, ignore_errors=True)
+
+    def test_routed_script_path_with_paren_or_pipe_fails_fast(self):
+        paren_temp = self.root / "Temp (1)"
+        paren_temp.mkdir()
+        runner = Mock()
+
+        with (
+            patch.object(altium_reload.tempfile, "tempdir", paren_temp),
+            patch.object(altium_reload, "_short_path", side_effect=lambda path: path),
+        ):
+            with self.assertRaisesRegex(PermissionError, r"'\)' or '\|'"):
+                compile_and_reload_in_altium(
+                    self.pkg, self.output, self.exe, expected_component_count=1, runner=runner,
+                )
+        runner.assert_not_called()
+        self.assertEqual(list(paren_temp.iterdir()), [])
+
+        with patch.object(altium_reload, "_short_path", side_effect=lambda path: Path(f"{path}|bad")):
+            with self.assertRaisesRegex(PermissionError, r"'\)' or '\|'"):
+                compile_and_reload_in_altium(
+                    self.pkg, self.output, self.exe, expected_component_count=1, runner=runner,
+                )
+        runner.assert_not_called()
+
 
 class LibPkgParsingAndDiscovery(unittest.TestCase):
     def setUp(self):
@@ -329,6 +475,37 @@ class LibPkgParsingAndDiscovery(unittest.TestCase):
             {Path(item.libpkg_path) for item in split_found},
             {pkg_a.resolve(), pkg_b.resolve()},
         )
+
+    def test_canonical_path_collapses_parent_segments_for_nonexistent_dirs(self):
+        sub_dir = self.root / "nested" / "pkg_dir"
+        sub_dir.mkdir(parents=True)
+
+        direct = intlib_mod._canonical_path(sub_dir / ".." / "NonExistentOut" / "Demo.IntLib")
+        self.assertNotIn("..", direct.parts)
+        self.assertEqual(direct, (self.root / "nested" / "NonExistentOut" / "Demo.IntLib").resolve())
+
+        pkg = _write_libpkg(
+            sub_dir / "RelPkg.LibPkg",
+            [r"..\NotCreatedYet\Lib.SchLib"],
+            output_path=r"..\NonExistentOut",
+        )
+        info = parse_libpkg(pkg)
+        out_path = Path(info.output_intlib_path)
+        self.assertNotIn("..", out_path.parts)
+        self.assertEqual(out_path, (self.root / "nested" / "NonExistentOut" / "RelPkg.IntLib").resolve())
+        self.assertEqual(len(info.missing_documents), 1)
+        missing_path = Path(info.missing_documents[0].resolved_path)
+        self.assertNotIn("..", missing_path.parts)
+        self.assertEqual(missing_path, (self.root / "nested" / "NotCreatedYet" / "Lib.SchLib").resolve())
+
+        # discover_libpkg matches normalized paths even when the sibling directory does not exist yet.
+        # Put the LibPkg at the shared parent so walking upward from the nonexistent sibling finds it.
+        shared_pkg = _write_libpkg(
+            self.root / "nested" / "Shared.LibPkg",
+            [r"pkg_dir\..\NotCreatedYet\Lib.SchLib"],
+        )
+        found = discover_libpkg([self.root / "nested" / "NotCreatedYet" / "Lib.SchLib"], max_up=2)
+        self.assertEqual([Path(item.libpkg_path) for item in found], [shared_pkg.resolve()])
 
 
 class NativeIntLibCompilation(unittest.TestCase):
@@ -592,8 +769,18 @@ class NativeIntLibCompilation(unittest.TestCase):
         ):
             result = compile_intlib(pkg, backup=True)
 
+        expected_min_mtime = max(
+            p.stat().st_mtime_ns
+            for p in (pkg, pkg.with_suffix(".SchLib"), pkg.with_suffix(".PcbLib"))
+        )
         detect.assert_called_once_with(output)
-        delegate.assert_called_once_with(pkg.resolve(), output, locker.exe_path, expected_component_count=1)
+        delegate.assert_called_once_with(
+            pkg.resolve(),
+            output,
+            locker.exe_path,
+            expected_component_count=1,
+            min_output_mtime_ns=expected_min_mtime,
+        )
         self.assertEqual(result.compile_backend, "altium")
         self.assertTrue(result.reloaded_in_altium)
         self.assertEqual(result.component_count, 1)
@@ -609,6 +796,7 @@ class NativeIntLibCompilation(unittest.TestCase):
             ("Disabled", r"X2\.EXE.*disabled.*--altium-reload"),
             ("NonAltium", r"X2\.EXE.*Other\.exe.*requires every locking process"),
             ("Unresolved", r"Unknown Locker.*requires every locking process"),
+            ("MultipleAltium", r"PID 42.*PID 45.*Multiple Altium Designer instances"),
             ("CustomOutput", r"X2\.EXE.*default output.*custom --output"),
             ("Relocated", r"X2\.EXE.*stale relocated.*Fix the paths"),
         ):
@@ -621,6 +809,8 @@ class NativeIntLibCompilation(unittest.TestCase):
                 lockers.append(LockingProcess(43, "Other", self.root / "Other.exe", False))
             elif name == "Unresolved":
                 lockers.append(LockingProcess(44, "Unknown Locker", None, False))
+            elif name == "MultipleAltium":
+                lockers.append(LockingProcess(45, "Altium Designer", self.root / "Altium 25" / "X2.EXE", True))
             elif name == "Disabled":
                 options["altium_reload"] = False
             elif name == "Relocated":
@@ -674,6 +864,76 @@ class NativeIntLibCompilation(unittest.TestCase):
                 self.assertEqual(old_backup.read_bytes(), b"earlier successful backup")
                 self.assertEqual(output.read_bytes(), original)
                 self.assertFalse(run_dirs[-1].exists())
+
+    def test_compile_intlib_preserves_backup_when_altium_overwrote_before_failure(self):
+        # 1) QA-1 & post-compile refresh failure: AD already overwrote target before erroring -> keep fresh .bak.
+        for label, status, expected_re in (
+            ("StaleSchLibMismatch", b"OK|wasOpen=1|count=0|restored=1\r\n", r"instead of the expected 1"),
+            ("RefreshFailedAfterOverwrite", b"ERR|refresh_libraries|Refresh failed\r\n", r"refresh_libraries"),
+        ):
+            with self.subTest(label=label):
+                pkg, output, locker = self._prepare_for_altium_reload(label)
+                original = output.read_bytes()
+                overwritten = b"overwritten by Altium before failure"
+
+                def overwrite_runner(_command, work_dir):
+                    output.write_bytes(overwritten)
+                    (work_dir / "status.txt").write_bytes(status)
+
+                with (
+                    patch("jlc2ad.intlib.os.replace", side_effect=_windows_lock_error()),
+                    patch.object(altium_reload, "find_locking_processes", return_value=[locker]),
+                    patch.object(
+                        altium_reload, "compile_and_reload_in_altium",
+                        side_effect=partial(compile_and_reload_in_altium, runner=overwrite_runner),
+                    ),
+                ):
+                    with self.assertRaisesRegex(PermissionError, expected_re):
+                        compile_intlib(pkg, backup=True)
+
+                preserved_bak = output.with_name(f"{output.name}.bak")
+                self.assertTrue(preserved_bak.is_file(), "backup must be preserved after target was overwritten")
+                self.assertEqual(preserved_bak.read_bytes(), original)
+                self.assertEqual(output.read_bytes(), overwritten)
+
+        # 2) R1 end-to-end: stale unchanged output fails & removes redundant backup; up-to-date no-op succeeds.
+        pkg, output, locker = self._prepare_for_altium_reload("StaleVsNoOp")
+        original = output.read_bytes()
+        sch = pkg.with_suffix(".SchLib")
+        noop_runner = lambda _cmd, work_dir: (work_dir / "status.txt").write_bytes(
+            b"OK|wasOpen=1|count=1|restored=1\r\n"
+        )
+
+        # Make output newer than sources -> locked no-op succeeds cleanly.
+        future_ns = max(p.stat().st_mtime_ns for p in (pkg, sch, pkg.with_suffix(".PcbLib"))) + 2_000_000_000
+        os.utime(output, ns=(future_ns, future_ns))
+        with (
+            patch("jlc2ad.intlib.os.replace", side_effect=_windows_lock_error()),
+            patch.object(altium_reload, "find_locking_processes", return_value=[locker]),
+            patch.object(
+                altium_reload, "compile_and_reload_in_altium",
+                side_effect=partial(compile_and_reload_in_altium, runner=noop_runner),
+            ),
+        ):
+            ok_noop = compile_intlib(pkg, backup=False)
+        self.assertEqual(ok_noop.compile_backend, "altium")
+        self.assertTrue(ok_noop.reloaded_in_altium)
+
+        # Touch source newer than output -> unchanged target must fail closed and delete redundant .bak.
+        newer_ns = future_ns + 2_000_000_000
+        os.utime(sch, ns=(newer_ns, newer_ns))
+        with (
+            patch("jlc2ad.intlib.os.replace", side_effect=_windows_lock_error()),
+            patch.object(altium_reload, "find_locking_processes", return_value=[locker]),
+            patch.object(
+                altium_reload, "compile_and_reload_in_altium",
+                side_effect=partial(compile_and_reload_in_altium, runner=noop_runner),
+            ),
+        ):
+            with self.assertRaisesRegex(PermissionError, r"older than its source files"):
+                compile_intlib(pkg, backup=True)
+        self.assertEqual(output.read_bytes(), original)
+        self.assertEqual([p.name for p in output.parent.iterdir()], [output.name])
 
 
 class IntLibCliIntegration(unittest.TestCase):

@@ -1286,6 +1286,24 @@ if not result["ok"]:
         self.assertIn("X2.EXE", locked_job["error"])
         self.assertIn("WinError 32", locked_job["error"])
 
+        # Component-count mismatch / stale open .SchLib surfaces explicit Chinese reload hint.
+        stale_exc = PermissionError(
+            "Cannot replace: access was denied (WinError 5). Altium live reload failed: "
+            "Altium compiled 12 component(s) instead of the expected 13 "
+            "(an edited .SchLib may be open with stale in-memory contents in Altium — "
+            "close or reload the .SchLib in Altium and retry)."
+        )
+        with patch("jlc2ad.gui.compile_intlib", side_effect=stale_exc):
+            stale_job = self._await_gui_job(
+                bridge,
+                bridge.start_compile_intlib({"libpkg_path": str(pkg), "altium_reload": True}),
+            )
+        self.assertEqual(stale_job["status"], "error", stale_job)
+        self.assertIn("关闭或重新加载", stale_job["error"])
+        self.assertIn(".SchLib", stale_job["error"])
+        self.assertIn("instead of the expected 13", stale_job["error"])
+        self.assertIn("关闭或重新加载", "\n".join(ev["message"] for ev in stale_job["events"]))
+
         # allow_duplicate_fields=False is respected
         dup_dir = self.root / "DupBridgePkg"
         dup_dir.mkdir()
@@ -1567,6 +1585,137 @@ if not result["ok"]:
 """
         process = subprocess.run(
             [sys.executable, "-c", script, str(sch), str(pcb), str(orphan_sch), str(expected_intlib)],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+
+    def test_gui_webview_init_app_guard_prevents_double_binding(self):
+        script = r"""
+import sys, time
+import webview
+from jlc2ad.gui import WorkbenchApi, _web_dir
+
+api = WorkbenchApi()
+result = {"ok": False, "error": None}
+app_js_source = (_web_dir() / "app.js").read_text(encoding="utf-8")
+
+def inspect_ui(window):
+    try:
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if window.evaluate_js("Boolean(window.__jlc2adReady)"):
+                break
+            time.sleep(0.05)
+        else:
+            raise RuntimeError("UI did not become ready")
+
+        assert window.evaluate_js("Boolean(window.__jlc2adInitStarted)") is True
+
+        # Install mock API handlers onto window.pywebview.api (without replacing window.pywebview itself).
+        window.evaluate_js(r'''
+            (() => {
+              window.__compileCalls = 0;
+              window.pywebview.api.get_app_info = async () => ({ ok: true, data: { name: "jlc2ad", version: "1.3.0" } });
+              window.pywebview.api.detect_libpkg = async () => ({
+                ok: true,
+                packages: [{
+                  libpkg_path: "C:\\demo\\Demo.LibPkg",
+                  name: "Demo",
+                  output_intlib_path: "C:\\demo\\Out\\Demo.IntLib",
+                  output_exists: false,
+                  is_stale: true,
+                  missing_documents: [],
+                  relocated_documents: [],
+                }],
+              });
+              window.pywebview.api.start_compile_intlib = async () => {
+                window.__compileCalls += 1;
+                return { ok: false, error: "stop" };
+              };
+            })();
+        ''')
+
+        # Path 1: simulate late pywebviewready after initApp() already ran (DOMContentLoaded fallback + late event).
+        window.evaluate_js('window.__savedApi = window.pywebview.api; window.pywebview.api = null;')
+        window.evaluate_js(app_js_source)
+        window.evaluate_js(
+            'window.pywebview.api = window.__savedApi;'
+            'window.dispatchEvent(new Event("pywebviewready"));'
+            'window.dispatchEvent(new Event("pywebviewready"));'
+        )
+        # Path 2: simulate direct second initApp() invocation when pywebview.api is already present.
+        window.evaluate_js(app_js_source)
+        time.sleep(0.15)
+
+        ready_logs = window.evaluate_js(
+            'Array.from(document.querySelectorAll("#log-output .log-line"))'
+            '.filter((el) => el.textContent.includes("工作台已就绪")).length'
+        )
+        assert ready_logs == 1, f"Expected 1 ready log line, got {ready_logs!r}"
+
+        # Theme toggle and drawer toggle must each fire once (double-binding would toggle twice and cancel out).
+        before_theme = window.evaluate_js('document.documentElement.dataset.theme || "dark"')
+        window.evaluate_js('document.getElementById("theme-toggle").click()')
+        after_theme = window.evaluate_js('document.documentElement.dataset.theme || "dark"')
+        assert after_theme != before_theme, (before_theme, after_theme)
+
+        before_collapsed = window.evaluate_js('document.getElementById("bottom-drawer").classList.contains("collapsed")')
+        window.evaluate_js('document.getElementById("drawer-toggle-btn").click()')
+        after_collapsed = window.evaluate_js('document.getElementById("bottom-drawer").classList.contains("collapsed")')
+        assert after_collapsed != before_collapsed, (before_collapsed, after_collapsed)
+
+        # Trigger libpkg detection + compile click -> start_compile_intlib must fire exactly once.
+        window.evaluate_js('''
+            (() => {
+              const inp = document.getElementById("path-schlib");
+              inp.value = "C:\\\\demo\\\\Demo.SchLib";
+              inp.dispatchEvent(new Event("change", { bubbles: true }));
+            })();
+        ''')
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if window.evaluate_js('!document.getElementById("libpkg-card").classList.contains("hidden")'):
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("LibPkg card did not become visible")
+
+        window.evaluate_js('document.getElementById("run-compile-intlib-btn").click()')
+        time.sleep(0.15)
+        compile_calls = window.evaluate_js('window.__compileCalls')
+        assert compile_calls == 1, f"Expected 1 compile call, got {compile_calls!r}"
+
+        result["ok"] = True
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        window.destroy()
+
+window = webview.create_window(
+    "jlc2ad-init-guard-test",
+    url=str(_web_dir() / "index.html"),
+    js_api=api,
+    width=1280,
+    height=800,
+    hidden=True,
+    background_color="#0f1117",
+)
+api.attach_window(window)
+try:
+    webview.start(inspect_ui, window, gui="edgechromium")
+finally:
+    api.close()
+if not result["ok"]:
+    print(result["error"], file=sys.stderr)
+    raise SystemExit(1)
+"""
+        process = subprocess.run(
+            [sys.executable, "-c", script],
             cwd=Path(__file__).resolve().parents[1],
             capture_output=True,
             text=True,
