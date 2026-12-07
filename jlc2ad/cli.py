@@ -54,6 +54,7 @@ def _parser() -> argparse.ArgumentParser:
     importer = commands.add_parser("import", help="Merge parts into libraries or export to a directory")
     inspector = commands.add_parser("inspect", help="Preview conversion results without writing files")
     inventory = commands.add_parser("list", help="Read the contents of existing Altium libraries")
+    compiler = commands.add_parser("compile", help="Compile an Altium .LibPkg into a native .IntLib")
     searcher = commands.add_parser("search", help="Search LCSC components online")
     searcher.add_argument("query", nargs="+", metavar="KEYWORD", help="Part number, C-number, package, or keywords")
     searcher.add_argument("--page", type=int, default=1, help="Result page number (default: 1)")
@@ -67,11 +68,14 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--no-restyle", action="store_true", help="Keep source schematic text styles")
         command.add_argument("--style-config", "--style-profile", dest="style_profile", type=Path,
                              help="Load a custom JSON text style")
-    for command in (importer, inventory):
+    for command in (importer, inventory, compiler):
         command.add_argument("--schlib", type=Path, help="Altium schematic library")
         command.add_argument("--pcblib", type=Path, help="Altium PCB library")
         command.add_argument("--allow-dup-fields", action=argparse.BooleanOptionalAction, default=True,
                              help="Allow duplicate fields in existing SchLib records (default: enabled)")
+    compiler.add_argument("--libpkg", type=Path, help="Altium integrated library package (.LibPkg)")
+    compiler.add_argument("--output", type=Path, help="Override output .IntLib file path")
+    compiler.add_argument("--backup", action="store_true", help="Back up existing .IntLib before replacing it")
     importer.add_argument("--step-dir", type=Path, help="Export standalone STEP files")
     importer.add_argument("--out-dir", type=Path, help="Export a SchLib/PcbLib pair to this directory")
     importer.add_argument("--per-part", action="store_true", help="Create one library pair per part")
@@ -79,7 +83,9 @@ def _parser() -> argparse.ArgumentParser:
                           help="Handle existing entries (default: skip symbols and reuse footprints)")
     importer.add_argument("--require-3d", action="store_true", help="Fail any part without the requested 3D output")
     importer.add_argument("--backup", action="store_true", help="Back up existing libraries before replacing them")
-    for command in (importer, inspector, inventory, searcher):
+    importer.add_argument("--compile-intlib", action="store_true",
+                          help="Recompile parent .LibPkg into .IntLib after importing")
+    for command in (importer, inspector, inventory, searcher, compiler):
         command.add_argument("--json", action="store_true", help="Print structured JSON")
     return parser
 
@@ -112,6 +118,56 @@ def _print_details(blockers, warnings):
         print(f"  Warning  {warning}")
 
 
+def _format_size(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.2f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes} B"
+
+
+def _print_compile_result(result) -> None:
+    print(f"Compiled {Path(result.libpkg_path).name} -> {result.intlib_path}")
+    print(
+        f"  {result.component_count} components, {result.linked_footprint_count} linked footprints"
+        f" ({result.unique_footprint_count} unique), {_format_size(result.output_size_bytes)}"
+        f" ({result.elapsed_seconds:.2f}s)"
+    )
+    if result.backup_path:
+        print(f"  Backup   {result.backup_path}")
+    _print_details([], result.warnings)
+
+
+def _run_compile(args):
+    from .intlib import compile_intlib, discover_libpkg
+
+    if args.libpkg is not None:
+        libpkg = args.libpkg
+    else:
+        targets = [p for p in (args.schlib, args.pcblib) if p is not None]
+        if not targets:
+            raise ValueError("Provide --libpkg or at least one of --schlib / --pcblib.")
+        discovered = discover_libpkg(targets)
+        if not discovered:
+            raise ValueError("No parent .LibPkg found referencing the specified library path(s).")
+        if len(discovered) > 1:
+            names = ", ".join(pkg.libpkg_path for pkg in discovered)
+            raise ValueError(f"Multiple parent .LibPkg files found ({names}); specify one with --libpkg.")
+        libpkg = discovered[0].libpkg_path
+
+    result = compile_intlib(
+        libpkg,
+        output_path=args.output,
+        backup=args.backup,
+        allow_duplicate_fields=args.allow_dup_fields,
+    )
+    if args.json:
+        print(json.dumps(asdict(result), ensure_ascii=False, indent=2))
+    else:
+        _print_compile_result(result)
+    return 0
+
+
 def _run_import(args, parts, profile):
     from .library import import_parts
 
@@ -121,17 +177,65 @@ def _run_import(args, parts, profile):
         embed_3d=not args.no_3d, require_3d=args.require_3d, backup=args.backup,
         restyle=not args.no_restyle, style_profile=profile, allow_duplicate_fields=args.allow_dup_fields,
     )
+
+    intlib_results = []
+    intlib_errors = []
+    compile_skipped_reason = None
+    if args.compile_intlib:
+        from .intlib import compile_intlib, discover_libpkg
+
+        targets = [p for p in (summary.schlib_path, summary.pcblib_path) if p]
+        if not targets:
+            targets = list(
+                dict.fromkeys(
+                    path
+                    for outcome in summary.outcomes
+                    for path in outcome.paths
+                    if Path(path).suffix.casefold() in {".schlib", ".pcblib"}
+                )
+            )
+        if not targets:
+            compile_skipped_reason = "No library target available for .LibPkg discovery."
+        elif summary.succeeded_count == 0 and summary.failed_count > 0:
+            compile_skipped_reason = "Skipped IntLib compilation because no parts were imported."
+        else:
+            discovered = discover_libpkg(targets)
+            if not discovered:
+                compile_skipped_reason = "No parent .LibPkg detected; skipped IntLib compilation."
+            for pkg in discovered:
+                try:
+                    intlib_results.append(
+                        compile_intlib(
+                            pkg.libpkg_path,
+                            backup=args.backup,
+                            allow_duplicate_fields=args.allow_dup_fields,
+                        )
+                    )
+                except Exception as exc:
+                    intlib_errors.append({"libpkg_path": pkg.libpkg_path, "error": str(exc)})
+
     if args.json:
         result = asdict(summary)
         result.update(succeeded_count=summary.succeeded_count, failed_count=summary.failed_count,
                       skipped_count=summary.skipped_count)
+        if args.compile_intlib:
+            result["intlib_results"] = [asdict(item) for item in intlib_results]
+            if intlib_errors:
+                result["intlib_errors"] = intlib_errors
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         for outcome in summary.outcomes:
             print(_import_description(outcome))
             _print_details(outcome.blockers, outcome.warnings)
         print(f"{summary.succeeded_count} succeeded, {summary.skipped_count} skipped, {summary.failed_count} failed")
-    return int(summary.failed_count > 0)
+        if args.compile_intlib:
+            for compiled in intlib_results:
+                _print_compile_result(compiled)
+            for item in intlib_errors:
+                print(f"IntLib compile failed ({Path(item['libpkg_path']).name}): {item['error']}", file=sys.stderr)
+            if not intlib_results and not intlib_errors and compile_skipped_reason:
+                print(compile_skipped_reason)
+    return int(summary.failed_count > 0 or bool(intlib_errors))
 
 
 def _run_inspect(args, parts, profile):
@@ -209,6 +313,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "list":
             return _run_list(args)
+        if args.command == "compile":
+            return _run_compile(args)
         if args.command == "search":
             return _run_search(args)
         parts = _part_ids(args)

@@ -1,0 +1,540 @@
+"""Offline unit and CLI tests for .LibPkg discovery and native .IntLib compilation."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import struct
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+import zlib
+
+from altium_monkey.altium_intlib import AltiumIntLib
+from altium_monkey.altium_ole import AltiumOleFile, AltiumOleWriter
+from altium_monkey.altium_schlib_container import SCHLIB_V5_HEADER
+
+from jlc2ad import intlib as intlib_mod
+from jlc2ad.cli import main
+from jlc2ad.intlib import compile_intlib, discover_libpkg, parse_libpkg
+from jlc2ad.library import import_parts
+from test_fixtures import fixture_part
+
+
+def _write_libpkg(
+    path: Path,
+    documents: list[str],
+    *,
+    output_path: str = "",
+    encoding: str = "utf-8",
+) -> Path:
+    lines = [
+        "[Design]",
+        "Version=1.0",
+        "HierarchyMode=0",
+        f"OutputPath={output_path}",
+        "",
+    ]
+    for idx, doc in enumerate(documents, start=1):
+        lines.extend(
+            [
+                f"[Document{idx}]",
+                f"DocumentPath={doc}",
+                f"DocumentUniqueId=DOC{idx:05d}",
+                "",
+            ]
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes("\r\n".join(lines).encode(encoding))
+    return path
+
+
+def _parse_params_records(data: bytes) -> list[bytes]:
+    pos = 0
+    records = []
+    while pos < len(data):
+        rlen = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+        records.append(data[pos : pos + rlen])
+        pos += rlen
+    return records
+
+
+class LibPkgParsingAndDiscovery(unittest.TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+
+    def test_parse_libpkg_relative_reversed_order_and_custom_output_path(self):
+        pkg_dir = self.root / "MyPkg"
+        pkg_dir.mkdir()
+        sch = pkg_dir / "MyPkg.SchLib"
+        pcb = pkg_dir / "MyPkg.PcbLib"
+        sim = pkg_dir / "Models.Mdl"
+        sch.write_bytes(b"sch")
+        pcb.write_bytes(b"pcb")
+        sim.write_bytes(b"sim")
+
+        pkg = _write_libpkg(
+            pkg_dir / "MyPkg.LibPkg",
+            ["MyPkg.PcbLib", "MyPkg.SchLib", "Models.Mdl", "Missing.PcbLib"],
+            output_path="",
+        )
+        info = parse_libpkg(pkg)
+        self.assertEqual(info.name, "MyPkg")
+        self.assertEqual(
+            Path(info.output_intlib_path),
+            (pkg_dir / "Project Outputs for MyPkg" / "MyPkg.IntLib").resolve(),
+        )
+        self.assertFalse(info.output_exists)
+        self.assertTrue(info.is_stale)
+        self.assertEqual([Path(p) for p in info.schlib_paths], [sch.resolve()])
+        self.assertEqual([Path(p) for p in info.pcblib_paths], [pcb.resolve()])
+        self.assertEqual([d.kind for d in info.other_documents], ["other"])
+        self.assertEqual([Path(d.resolved_path).name for d in info.missing_documents], ["Missing.PcbLib"])
+
+        # Custom relative OutputPath and freshness check
+        pkg2 = _write_libpkg(
+            pkg_dir / "CustomOut.LibPkg",
+            ["MyPkg.SchLib", "MyPkg.PcbLib"],
+            output_path=r"Build\Out",
+        )
+        info2 = parse_libpkg(pkg2)
+        expected_out = (pkg_dir / "Build" / "Out" / "CustomOut.IntLib").resolve()
+        self.assertEqual(Path(info2.output_intlib_path), expected_out)
+        expected_out.parent.mkdir(parents=True, exist_ok=True)
+        expected_out.write_bytes(b"fake")
+        # Force output mtime newer than all sources
+        future_ns = max(p.stat().st_mtime_ns for p in (pkg2, sch, pcb)) + 2_000_000_000
+        os.utime(expected_out, ns=(future_ns, future_ns))
+        fresh = parse_libpkg(pkg2)
+        self.assertTrue(fresh.output_exists)
+        self.assertFalse(fresh.is_stale)
+
+        # Touch source SchLib newer than output -> becomes stale
+        newer_ns = future_ns + 2_000_000_000
+        os.utime(sch, ns=(newer_ns, newer_ns))
+        stale = parse_libpkg(pkg2)
+        self.assertTrue(stale.output_exists)
+        self.assertTrue(stale.is_stale)
+
+    def test_parse_libpkg_relocated_absolute_paths_and_gbk_encoding(self):
+        pkg_dir = self.root / "中文库目录"
+        sub_dir = pkg_dir / "Sch"
+        sub_dir.mkdir(parents=True)
+        sch = sub_dir / "被动器件.SchLib"
+        pcb = pkg_dir / "被动器件.PcbLib"
+        sch.write_bytes(b"sch")
+        pcb.write_bytes(b"pcb")
+
+        pkg = _write_libpkg(
+            pkg_dir / "被动器件.LibPkg",
+            [
+                r"Z:\NonExistentOldMachine\AltiumLibs\中文库目录\Sch\被动器件.SchLib",
+                r"Z:\NonExistentOldMachine\AltiumLibs\中文库目录\被动器件.PcbLib",
+            ],
+            encoding="gb18030",
+        )
+        info = parse_libpkg(pkg)
+        self.assertEqual([Path(p) for p in info.schlib_paths], [sch.resolve()])
+        self.assertEqual([Path(p) for p in info.pcblib_paths], [pcb.resolve()])
+        self.assertEqual(len(info.relocated_documents), 2)
+        self.assertTrue(all(doc.relocated and doc.exists for doc in info.relocated_documents))
+        self.assertEqual(info.missing_documents, [])
+
+    def test_discover_libpkg_ancestors_strict_membership_and_ranking(self):
+        # Tree:
+        # root/
+        #   Top.LibPkg (depth 3 from leaf, references leaf/Lib.SchLib only)
+        #   a/b/c/
+        #     Lib.SchLib, Lib.PcbLib
+        #     Unrelated.LibPkg (references Other.SchLib -> MUST NOT match!)
+        #     Broken.LibPkg (corrupted INI -> gracefully ignored)
+        #     Pair.LibPkg (depth 0, references BOTH Lib.SchLib and Lib.PcbLib)
+        #   a/b/
+        #     ParentOnly.LibPkg (depth 1, references c\Lib.SchLib)
+        #   a/b/c/d/DeepTooFar/ -> verify max_up=3 boundary
+        leaf = self.root / "a" / "b" / "c"
+        leaf.mkdir(parents=True)
+        sch = leaf / "Lib.SchLib"
+        pcb = leaf / "Lib.PcbLib"
+        other = leaf / "Other.SchLib"
+        for p in (sch, pcb, other):
+            p.write_bytes(b"x")
+
+        pair_pkg = _write_libpkg(leaf / "Pair.LibPkg", ["Lib.SchLib", "Lib.PcbLib"])
+        _write_libpkg(leaf / "Unrelated.LibPkg", ["Other.SchLib"])
+        (leaf / "Broken.LibPkg").write_text("not-an-ini-header\nkey=val\n", encoding="utf-8")
+        parent_pkg = _write_libpkg(self.root / "a" / "b" / "ParentOnly.LibPkg", [r"c\Lib.SchLib"])
+        top_pkg = _write_libpkg(self.root / "Top.LibPkg", [r"a\b\c\Lib.SchLib"])
+
+        # Both targets: Pair.LibPkg (2 matches, depth 0) > ParentOnly (1 match, depth 1) > Top (1 match, depth 3)
+        found = discover_libpkg([sch, pcb], max_up=3)
+        self.assertEqual(
+            [Path(item.libpkg_path) for item in found],
+            [pair_pkg.resolve(), parent_pkg.resolve(), top_pkg.resolve()],
+        )
+        self.assertEqual(len(found[0].matched_targets), 2)
+        self.assertEqual(len(found[1].matched_targets), 1)
+
+        # With max_up=2, depth-3 Top.LibPkg is excluded
+        found_shallow = discover_libpkg([sch, pcb], max_up=2)
+        self.assertEqual(
+            [Path(item.libpkg_path) for item in found_shallow],
+            [pair_pkg.resolve(), parent_pkg.resolve()],
+        )
+
+        # Separate packages for SchLib vs PcbLib both returned
+        split_dir = self.root / "split"
+        split_dir.mkdir()
+        s1 = split_dir / "A.SchLib"
+        p1 = split_dir / "B.PcbLib"
+        s1.write_bytes(b"s")
+        p1.write_bytes(b"p")
+        pkg_a = _write_libpkg(split_dir / "PkgA.LibPkg", ["A.SchLib"])
+        pkg_b = _write_libpkg(split_dir / "PkgB.LibPkg", ["B.PcbLib"])
+        split_found = discover_libpkg([s1, p1])
+        self.assertEqual(
+            {Path(item.libpkg_path) for item in split_found},
+            {pkg_a.resolve(), pkg_b.resolve()},
+        )
+
+
+class NativeIntLibCompilation(unittest.TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+
+    def _fetch(self, cid, *, include_3d):
+        return fixture_part(cid, include_3d=include_3d)
+
+    def _build_fixture_pair(self, folder: Path, stem: str, part_ids: list[str], *, embed_3d: bool = False):
+        folder.mkdir(parents=True, exist_ok=True)
+        sch = folder / f"{stem}.SchLib"
+        pcb = folder / f"{stem}.PcbLib"
+        summary = import_parts(
+            part_ids,
+            schlib_path=sch,
+            pcblib_path=pcb,
+            embed_3d=embed_3d,
+            fetcher=self._fetch,
+        )
+        self.assertEqual(summary.failed_count, 0, summary)
+        return sch, pcb
+
+    def test_compile_intlib_full_ole_format_readback_and_backup(self):
+        pkg_dir = self.root / "DemoLib"
+        sch, pcb = self._build_fixture_pair(pkg_dir, "DemoLib", ["C14663", "C6186"], embed_3d=False)
+        pkg = _write_libpkg(pkg_dir / "DemoLib.LibPkg", ["DemoLib.SchLib", "DemoLib.PcbLib"])
+
+        result = compile_intlib(pkg)
+        out_path = Path(result.intlib_path)
+        self.assertTrue(out_path.is_file())
+        self.assertEqual(out_path, (pkg_dir / "Project Outputs for DemoLib" / "DemoLib.IntLib").resolve())
+        self.assertEqual(result.schlib_count, 1)
+        self.assertEqual(result.pcblib_count, 1)
+        self.assertEqual(result.component_count, 2)
+        self.assertEqual(result.linked_footprint_count, 2)
+        self.assertEqual(result.unique_footprint_count, 2)
+        self.assertEqual(result.missing_footprints, [])
+        self.assertIsNone(result.backup_path)
+        self.assertEqual(result.output_size_bytes, out_path.stat().st_size)
+
+        # Verify raw OLE structure, zero CLSID, exact compressed streams, and Parameters   .bin
+        with AltiumOleFile(str(out_path)) as ole:
+            self.assertEqual(ole.root.clsid, b"\x00" * 16)
+            self.assertEqual(ole.openstream("Version.Txt"), b"\x00\x02\x00\x00\x00")
+            sch_dec = zlib.decompress(ole.openstream("SchLib/0.schlib")[1:])
+            pcb_dec = zlib.decompress(ole.openstream("PCBLib/0.pcblib")[1:])
+            self.assertEqual(hashlib.sha256(sch_dec).digest(), hashlib.sha256(sch.read_bytes()).digest())
+            self.assertEqual(hashlib.sha256(pcb_dec).digest(), hashlib.sha256(pcb.read_bytes()).digest())
+
+            prm_dec = zlib.decompress(ole.openstream("Parameters   .bin")[1:])
+            recs = _parse_params_records(prm_dec)
+            # 2 components + 2 attached models + 2 unique linked footprints = 6 records
+            self.assertEqual(len(recs), 6)
+            comp0_txt = recs[0].rstrip(b"\x00").decode("utf-8", errors="replace")
+            self.assertIn("Component Kind=Standard", comp0_txt)
+            self.assertIn("Footprint=", comp0_txt)
+            self.assertIn("Pin Count=", comp0_txt)
+            model0_txt = recs[1].rstrip(b"\x00").decode("utf-8", errors="replace")
+            self.assertIn("Height=", model0_txt)
+            self.assertIn("Pad Count=", model0_txt)
+
+        # Verify readback via altium_monkey.AltiumIntLib
+        with AltiumIntLib(out_path) as parsed:
+            self.assertIsNone(parsed.component_parse_error)
+            self.assertEqual(len(parsed.components), 2)
+            for comp in parsed.components:
+                self.assertEqual(comp.virtual_path, r":\SchLib\0.schlib")
+                self.assertEqual(len(comp.models), 1)
+                self.assertEqual(comp.models[0].virtual_path, r":\PCBLib\0.pcblib")
+
+        # LibPkg is no longer stale after compile
+        refreshed = parse_libpkg(pkg)
+        self.assertTrue(refreshed.output_exists)
+        self.assertFalse(refreshed.is_stale)
+
+        # Recompile with backup=True creates .bak preserving previous bytes
+        first_bytes = out_path.read_bytes()
+        result2 = compile_intlib(pkg, backup=True)
+        self.assertIsNotNone(result2.backup_path)
+        bak_path = Path(result2.backup_path)
+        self.assertTrue(bak_path.is_file())
+        self.assertEqual(bak_path.read_bytes(), first_bytes)
+
+    def test_compile_intlib_multiple_libraries_and_missing_footprint_warning(self):
+        pkg_dir = self.root / "MultiLib"
+        sch1, pcb1 = self._build_fixture_pair(pkg_dir, "PartA", ["C14663"], embed_3d=False)
+        sch2, _pcb2 = self._build_fixture_pair(pkg_dir, "PartB", ["C6186"], embed_3d=False)
+
+        # Include both SchLibs but omit PartB.PcbLib -> PartB's footprint is missing
+        pkg = _write_libpkg(pkg_dir / "MultiLib.LibPkg", ["PartA.SchLib", "PartB.SchLib", "PartA.PcbLib"])
+        result = compile_intlib(pkg)
+        self.assertEqual(result.schlib_count, 2)
+        self.assertEqual(result.pcblib_count, 1)
+        self.assertEqual(result.component_count, 2)
+        self.assertEqual(result.linked_footprint_count, 1)
+        self.assertEqual(result.unique_footprint_count, 1)
+        self.assertEqual(len(result.missing_footprints), 1)
+        self.assertTrue(any("not found in package .PcbLib" in w for w in result.warnings))
+
+        with AltiumIntLib(result.intlib_path) as parsed:
+            self.assertIsNone(parsed.component_parse_error)
+            vpaths = {c.virtual_path for c in parsed.components}
+            self.assertEqual(vpaths, {r":\SchLib\0.schlib", r":\SchLib\1.schlib"})
+            # Missing PCBLIB footprint is omitted from LibCrossRef models (matching native Altium)
+            model_counts = sorted(len(c.models) for c in parsed.components)
+            self.assertEqual(model_counts, [0, 1])
+
+        with AltiumOleFile(result.intlib_path) as ole:
+            prm_dec = zlib.decompress(ole.openstream("Parameters   .bin")[1:])
+            # 2 components + 1 linked model + 1 unique trailing footprint = 4 records
+            self.assertEqual(len(_parse_params_records(prm_dec)), 4)
+
+    def test_utf8_implementation_model_name_overrides_mojibake_ansi(self):
+        class _FakeImpl:
+            model_name = "GH1.25 4P Á¢Ìù"
+            datafile_entity = "GH1.25 4P Á¢Ìù"
+            model_datafiles = [("", "GH1.25 4P Á¢Ìù", "PCBLib")]
+            _raw_record = {
+                "RECORD": "45",
+                "%UTF8%ModelName": "GH1.25 4P 立贴",
+                "ModelName": "GH1.25 4P Á¢Ìù",
+                "%UTF8%ModelDatafileEntity0": "GH1.25 4P 立贴",
+                "ModelDatafileEntity0": "GH1.25 4P Á¢Ìù",
+            }
+
+        self.assertEqual(intlib_mod._impl_model_name(_FakeImpl()), "GH1.25 4P 立贴")
+        self.assertEqual(intlib_mod._impl_preferred_entities(_FakeImpl())[0], "GH1.25 4P 立贴")
+
+    def test_compile_intlib_uncapped_fat_chain_reader_path(self):
+        pkg_dir = self.root / "UncappedCheck"
+        self._build_fixture_pair(pkg_dir, "Uncapped", ["C14663"], embed_3d=False)
+        pkg = _write_libpkg(pkg_dir / "Uncapped.LibPkg", ["Uncapped.SchLib", "Uncapped.PcbLib"])
+
+        # Force _read_ole_stream_uncapped onto the manual FAT-chain branch even for small test streams
+        with patch.object(intlib_mod, "_ALTIUM_OLE_SAFE_STREAM_LIMIT", 128):
+            result = compile_intlib(pkg)
+        self.assertEqual(result.component_count, 1)
+        self.assertTrue(Path(result.intlib_path).is_file())
+
+    def test_extract_pcblib_metadata_multi_chunk_and_empty_toc(self):
+        pkg_dir = self.root / "TocFormats"
+        _sch, pcb = self._build_fixture_pair(pkg_dir, "TocFormats", ["C14663", "C6186"], embed_3d=False)
+
+        with AltiumOleFile(str(pcb)) as orig:
+            orig_streams = {"/".join(p): orig.openstream(p) for p in orig.listdir(streams=True, storages=False)}
+            orig_storages = ["/".join(p) for p in orig.listdir(streams=False, storages=True)]
+            clsid = orig.root.clsid
+
+        # Build a multi-chunk TOC (AltiumPcbLib.save style: one <u32 len> chunk per footprint)
+        fp_names = [name for _, name in intlib_mod._parse_library_data(orig_streams["Library/Data"]).entries]
+        self.assertEqual(len(fp_names), 2)
+        chunk0 = f"Name={fp_names[0]}|Pad Count=2|Height=12.5|Description=FirstChunk\x00".encode("ascii")
+        chunk1 = f"Name={fp_names[1]}|Pad Count=4|Height=33.0|Description=SecondChunk\x00".encode("ascii")
+        multi_toc = (
+            struct.pack("<I", len(chunk0)) + chunk0 + struct.pack("<I", len(chunk1)) + chunk1
+        )
+
+        def _rewrite_with_toc(toc_bytes: bytes) -> bytes:
+            out = self.root / "toc_test.PcbLib"
+            writer = AltiumOleWriter(clsid=clsid)
+            for st in orig_storages:
+                writer.addEntry(st, storage=True)
+            for k, v in orig_streams.items():
+                if k.casefold() != "library/componentparamstoc/data":
+                    writer.add_stream(k, v)
+            writer.add_stream("Library/ComponentParamsTOC/Data", toc_bytes)
+            writer.write(out)
+            return out.read_bytes()
+
+        multi_meta = intlib_mod._extract_pcblib_metadata(_rewrite_with_toc(multi_toc))
+        self.assertEqual(multi_meta[fp_names[0].casefold()].height, "12.5")
+        self.assertEqual(multi_meta[fp_names[0].casefold()].description, "FirstChunk")
+        self.assertEqual(multi_meta[fp_names[1].casefold()].height, "33.0")
+        self.assertEqual(multi_meta[fp_names[1].casefold()].pad_count, "4")
+        self.assertEqual(multi_meta[fp_names[1].casefold()].description, "SecondChunk")
+
+        # Empty b"" TOC must NOT raise ValueError and must cleanly fall back to footprint streams
+        empty_meta = intlib_mod._extract_pcblib_metadata(_rewrite_with_toc(b""))
+        self.assertEqual(set(empty_meta.keys()), {n.casefold() for n in fp_names})
+        self.assertTrue(all(int(m.pad_count) > 0 for m in empty_meta.values()))
+
+    def test_compile_intlib_duplicate_fields_and_missing_schlib_errors(self):
+        pkg_dir = self.root / "DupPkg"
+        pkg_dir.mkdir()
+        sch = pkg_dir / "Legacy.SchLib"
+        payload = f"|HEADER={SCHLIB_V5_HEADER}|CompCount=0|MinorVersion=1|minorversion=2\0".encode("ascii")
+        writer = AltiumOleWriter()
+        writer.add_stream("FileHeader", len(payload).to_bytes(4, "little") + payload)
+        writer.write(sch)
+
+        pkg = _write_libpkg(pkg_dir / "DupPkg.LibPkg", ["Legacy.SchLib"])
+        with self.assertRaisesRegex(Exception, "FileHeader"):
+            compile_intlib(pkg, allow_duplicate_fields=False)
+
+        ok_res = compile_intlib(pkg, allow_duplicate_fields=True)
+        self.assertEqual(ok_res.component_count, 0)
+        self.assertTrue(any("FileHeader" in w for w in ok_res.warnings))
+
+        # LibPkg with no existing .SchLib raises ValueError
+        empty_pkg = _write_libpkg(pkg_dir / "NoSch.LibPkg", ["DoesNotExist.SchLib"])
+        with self.assertRaisesRegex(ValueError, r"no existing \.SchLib"):
+            compile_intlib(empty_pkg)
+
+    def test_compile_intlib_windows_lock_error_cleans_up_temp_and_backup(self):
+        pkg_dir = self.root / "LockedPkg"
+        self._build_fixture_pair(pkg_dir, "LockedPkg", ["C14663"], embed_3d=False)
+        pkg = _write_libpkg(pkg_dir / "LockedPkg.LibPkg", ["LockedPkg.SchLib", "LockedPkg.PcbLib"])
+
+        first = compile_intlib(pkg)
+        out_path = Path(first.intlib_path)
+        original_bytes = out_path.read_bytes()
+
+        lock_exc = PermissionError(13, "The process cannot access the file")
+        lock_exc.winerror = 32
+        with patch("jlc2ad.intlib.os.replace", side_effect=lock_exc):
+            with self.assertRaises(PermissionError) as ctx:
+                compile_intlib(pkg, backup=True)
+
+        self.assertIn("Altium Designer", str(ctx.exception))
+        self.assertIn("WinError 32", str(ctx.exception))
+        # Original file untouched; temporary file and newly created backup cleaned up
+        self.assertEqual(out_path.read_bytes(), original_bytes)
+        leftovers = [p.name for p in out_path.parent.iterdir()]
+        self.assertEqual(leftovers, [out_path.name])
+
+
+class IntLibCliIntegration(unittest.TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+
+    def _fetch(self, cid, *, include_3d):
+        return fixture_part(cid, include_3d=include_3d)
+
+    def _run(self, *args):
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err), patch("jlc2ad.fetch.fetch_part", self._fetch):
+            try:
+                status = main(list(map(str, args)))
+            except SystemExit as exc:
+                status = exc.code
+        return status, out.getvalue(), err.getvalue()
+
+    def test_cli_compile_command_direct_discovered_and_errors(self):
+        pkg_dir = self.root / "CliPkg"
+        pkg_dir.mkdir()
+        sch = pkg_dir / "CliPkg.SchLib"
+        pcb = pkg_dir / "CliPkg.PcbLib"
+        status, out, err = self._run("import", "C14663", "--schlib", sch, "--pcblib", pcb, "--no-3d")
+        self.assertEqual((status, err), (0, ""), out)
+
+        pkg = _write_libpkg(pkg_dir / "CliPkg.LibPkg", ["CliPkg.SchLib", "CliPkg.PcbLib"])
+
+        # Compile via explicit --libpkg with --json
+        status, out, err = self._run("compile", "--libpkg", pkg, "--json")
+        self.assertEqual((status, err), (0, ""), out)
+        payload = json.loads(out)
+        self.assertEqual(payload["component_count"], 1)
+        self.assertEqual(payload["linked_footprint_count"], 1)
+        self.assertTrue(Path(payload["intlib_path"]).is_file())
+
+        # Compile via --schlib / --pcblib auto-discovery + custom --output + --backup
+        custom_out = self.root / "Custom" / "Out.IntLib"
+        status, out, err = self._run(
+            "compile", "--schlib", sch, "--pcblib", pcb, "--output", custom_out, "--backup"
+        )
+        self.assertEqual((status, err), (0, ""), out)
+        self.assertIn("Compiled CliPkg.LibPkg", out)
+        self.assertTrue(custom_out.is_file())
+
+        # Error: no arguments
+        status, out, err = self._run("compile")
+        self.assertEqual(status, 2)
+        self.assertIn("--libpkg", err)
+
+        # Error: no parent .LibPkg found
+        orphan = self.root / "Orphan.SchLib"
+        orphan.write_bytes(sch.read_bytes())
+        status, out, err = self._run("compile", "--schlib", orphan)
+        self.assertEqual(status, 2)
+        self.assertIn("No parent .LibPkg", err)
+
+        # Error: ambiguous multiple .LibPkg files
+        _write_libpkg(pkg_dir / "CliPkg2.LibPkg", ["CliPkg.SchLib", "CliPkg.PcbLib"])
+        status, out, err = self._run("compile", "--schlib", sch, "--pcblib", pcb)
+        self.assertEqual(status, 2)
+        self.assertIn("Multiple parent .LibPkg", err)
+
+    def test_cli_import_with_compile_intlib_flag(self):
+        pkg_dir = self.root / "AutoCompilePkg"
+        pkg_dir.mkdir()
+        sch = pkg_dir / "AutoCompilePkg.SchLib"
+        pcb = pkg_dir / "AutoCompilePkg.PcbLib"
+        pkg = _write_libpkg(pkg_dir / "AutoCompilePkg.LibPkg", ["AutoCompilePkg.SchLib", "AutoCompilePkg.PcbLib"])
+
+        # Import new part with --compile-intlib --json -> compiles automatically
+        status, out, err = self._run(
+            "import", "C14663", "--schlib", sch, "--pcblib", pcb, "--no-3d", "--compile-intlib", "--json"
+        )
+        self.assertEqual((status, err), (0, ""), out)
+        data = json.loads(out)
+        self.assertEqual(data["succeeded_count"], 1)
+        self.assertEqual(len(data["intlib_results"]), 1)
+        compiled = data["intlib_results"][0]
+        self.assertEqual(Path(compiled["libpkg_path"]), pkg.resolve())
+        self.assertEqual(compiled["component_count"], 1)
+        self.assertTrue(Path(compiled["intlib_path"]).is_file())
+
+        # Import without parent .LibPkg + --compile-intlib -> succeeds gracefully
+        no_pkg_dir = self.root / "NoPkg"
+        status, out, err = self._run(
+            "import", "C6186", "--out-dir", no_pkg_dir, "--no-3d", "--compile-intlib"
+        )
+        self.assertEqual((status, err), (0, ""), out)
+        self.assertIn("No parent .LibPkg detected", out)
+
+        # Import succeeds, but IntLib compile fails (e.g. locked by Altium) -> exit 1 & reports both
+        lock_exc = PermissionError("Cannot replace locked IntLib")
+        with patch("jlc2ad.intlib.compile_intlib", side_effect=lock_exc):
+            status, out, err = self._run(
+                "import", "C6186", "--schlib", sch, "--pcblib", pcb, "--no-3d", "--compile-intlib", "--json"
+            )
+        self.assertEqual(status, 1)
+        err_payload = json.loads(out)
+        self.assertEqual(err_payload["succeeded_count"], 1)
+        self.assertEqual(len(err_payload["intlib_errors"]), 1)
+        self.assertIn("locked", err_payload["intlib_errors"][0]["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

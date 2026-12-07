@@ -201,3 +201,43 @@ class PartPreview:
     footprint_svg: str | None = None
     footprint_layers: list[PreviewLayer] = field(default_factory=list)
     model_3d: PreviewModel3D | None = None
+
+
+@dataclass
+class LibPkgDocument:
+    raw_path: str
+    resolved_path: str
+    kind: Literal["schlib", "pcblib", "other"]
+    exists: bool = False
+    relocated: bool = False
+
+
+@dataclass
+class LibPkgInfo:
+    libpkg_path: str
+    name: str
+    output_intlib_path: str
+    output_exists: bool = False
+    is_stale: bool = False
+    schlib_paths: list[str] = field(default_factory=list)
+    pcblib_paths: list[str] = field(default_factory=list)
+    other_documents: list[LibPkgDocument] = field(default_factory=list)
+    missing_documents: list[LibPkgDocument] = field(default_factory=list)
+    relocated_documents: list[LibPkgDocument] = field(default_factory=list)
+    matched_targets: list[str] = field(default_factory=list)
+
+
+@dataclass
+class IntLibCompileResult:
+    libpkg_path: str
+    intlib_path: str
+    schlib_count: int = 0
+    pcblib_count: int = 0
+    component_count: int = 0
+    linked_footprint_count: int = 0
+    unique_footprint_count: int = 0
+    missing_footprints: list[str] = field(default_factory=list)
+    output_size_bytes: int = 0
+    backup_path: str | None = None
+    elapsed_seconds: float = 0.0
+    warnings: list[str] = field(default_factory=list)
