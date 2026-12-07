@@ -128,9 +128,18 @@ class AltiumReloadTests(unittest.TestCase):
             self.assertIn("Cfg.Count < 2", pascal)
             self.assertIn("Trim(Cfg.Strings[0])", pascal)
             self.assertIn("Trim(Cfg.Strings[1])", pascal)
+            self.assertIn("Jlc2AdIsInstalledLibrary", pascal)
+            self.assertIn("IntMan.InstalledLibraryCount", pascal)
+            self.assertIn("IntMan.InstalledLibraryPath", pascal)
+            self.assertIn("IntMan.AvailableLibraryCount", pascal)
+            self.assertIn("IntMan.AvailableLibraryPath", pascal)
+            self.assertIn("ERR|intman_unavailable|", pascal)
+            self.assertIn("ERR|not_installed_lock|avail=", pascal)
+            self.assertIn("For I := 2 To Cfg.Count - 1 Do", pascal)
             self.assertIn("DM_Projects", pascal)
             self.assertIn("DM_FocusedProject", pascal)
             self.assertIn("Free Documents", pascal)
+            self.assertIn("If (OrigPath <> '') And (Not FileExists(OrigPath)) Then OrigPath := '';", pascal)
             self.assertIn("Client.CurrentView", pascal)
             self.assertIn("OwnerDocument", pascal)
             self.assertIn("DM_LogicalDocumentCount", pascal)
@@ -150,8 +159,20 @@ class AltiumReloadTests(unittest.TestCase):
             self.assertNotIn("OpenDocumentCount", pascal)
             self.assertNotIn("DM_IsOpen", pascal)
             self.assertNotIn("DM_DocumentModified", pascal)
-            self.assertLess(pascal.index("ERR|dirty_source_doc|"), pascal.index("Client.CloseDocument"))
+            # Z1 & B1 guards must execute BEFORE WorkspaceManager:OpenObject opens LibPkg or DM_Compile runs.
+            first_open_idx = pascal.index("WorkspaceManager:OpenObject")
+            self.assertLess(pascal.index("ERR|not_installed_lock|avail="), first_open_idx)
+            self.assertLess(pascal.index("For I := 2 To Cfg.Count - 1 Do"), first_open_idx)
+            self.assertLess(pascal.index("ERR|dirty_source_doc|"), first_open_idx)
+            # Post-open dirty scan still precedes CloseDocument -> DM_Compile.
+            self.assertGreater(pascal.rindex("ERR|dirty_source_doc|"), first_open_idx)
+            self.assertLess(pascal.rindex("ERR|dirty_source_doc|"), pascal.index("Client.CloseDocument"))
             self.assertLess(pascal.index("Client.CloseDocument"), pascal.index("TargetPrj.DM_Compile;"))
+            # B2 FileExists(OrigPath) guard sits before NeedRestorePrj assignment.
+            self.assertLess(
+                pascal.index("If (OrigPath <> '') And (Not FileExists(OrigPath)) Then OrigPath := '';"),
+                pascal.index("NeedRestorePrj :="),
+            )
             self.assertRegex(pascal.casefold(), r"not wasopen")
             self.assertLess(pascal.index("WorkspaceManager:CloseObject"), pascal.rindex("WorkspaceManager:OpenObject"))
             self.assertLess(
@@ -240,7 +261,7 @@ class AltiumReloadTests(unittest.TestCase):
             with self.subTest(reported=reported):
                 with self.assertRaisesRegex(
                     PermissionError,
-                    rf"compiled {reported} component\(s\) instead of the expected 13.*\.SchLib.*close or reload",
+                    rf"compiled {reported} component\(s\) instead of the expected 13.*\.SchLib.*Messages panel.*close or reload",
                 ):
                     self._run(runner, expected_component_count=13)
 
@@ -479,12 +500,139 @@ class AltiumReloadTests(unittest.TestCase):
         with patch.object(altium_reload, "_get_token_elevation", return_value=(None, 5)):
             self.assertTrue(altium_reload._check_elevation_mismatch(123, False))
             self.assertFalse(altium_reload._check_elevation_mismatch(123, True))
+            # B6: unknown self_elevated (None) must NOT report a false-positive mismatch.
+            self.assertFalse(altium_reload._check_elevation_mismatch(123, None))
         with patch.object(altium_reload, "_get_token_elevation", return_value=(True, 0)):
             self.assertTrue(altium_reload._check_elevation_mismatch(123, False))
             self.assertFalse(altium_reload._check_elevation_mismatch(123, True))
+            self.assertFalse(altium_reload._check_elevation_mismatch(123, None))
         with patch.object(altium_reload, "_get_token_elevation", return_value=(False, 0)):
             self.assertFalse(altium_reload._check_elevation_mismatch(123, False))
             self.assertTrue(altium_reload._check_elevation_mismatch(123, True))
+            self.assertFalse(altium_reload._check_elevation_mismatch(123, None))
+
+    def test_source_paths_written_to_cfg_and_not_installed_lock_error_propagates(self):
+        sch = self.root / "源库.SchLib"
+        pcb = self.root / "源库.PcbLib"
+
+        def runner(_command, work_dir):
+            config = (work_dir / "cfg.txt").read_bytes()
+            self.assertTrue(config.startswith(b"\xff\xfe"))
+            self.assertEqual(
+                config[2:].decode("utf-16-le").splitlines(),
+                [str(self.pkg), str(self.output), str(sch), str(pcb)],
+            )
+            self.output.write_bytes(b"ok with sources")
+            (work_dir / "status.txt").write_bytes(b"OK|wasOpen=0|closed=1|count=1|restored=-1|reopened=0\r\n")
+
+        # Duplicate & blank source entries are deduplicated while preserving order and logical paths.
+        res = self._run(runner, source_paths=[sch, "", pcb, str(sch)], expected_component_count=1)
+        self.assertEqual(res.component_count, 1)
+
+        # Z1: ERR|not_installed_lock (avail=1 and avail=0) and ERR|intman_unavailable fail cleanly.
+        for status_line, pattern in (
+            (f"ERR|not_installed_lock|avail=1|{self.output}\r\n", r"not_installed_lock\|avail=1"),
+            (f"ERR|not_installed_lock|avail=0|{self.output}\r\n", r"not_installed_lock\|avail=0"),
+            ("ERR|intman_unavailable|Altium integrated library manager unavailable\r\n", r"intman_unavailable"),
+        ):
+            with self.subTest(status_line=status_line):
+                def err_runner(_command, work_dir, _line=status_line):
+                    (work_dir / "status.txt").write_bytes(_line.encode("utf-8"))
+
+                with self.assertRaisesRegex(PermissionError, pattern):
+                    self._run(err_runner, source_paths=[sch, pcb], expected_component_count=1)
+
+    def test_read_disk_intlib_component_count_hardening_and_retry(self):
+        def write_raw_lcr(name: str, payload: bytes) -> Path:
+            target = self.root / name
+            writer = AltiumOleWriter(clsid=b"\x00" * 16)
+            writer.add_stream("Version.Txt", b"\x00\x02\x00\x00\x00")
+            writer.add_stream("LibCrossRef.Txt", payload)
+            writer.write(target)
+            return target
+
+        # 1) Valid 0x02 + RFC 1950 zlib with standard 32K window (0x78) and smaller 4K window (0x48).
+        std_path = write_raw_lcr("std_zlib.IntLib", b"\x02" + zlib.compress(struct.pack("<I", 42), 6))
+        self.assertEqual(altium_reload._read_disk_intlib_component_count(std_path), 42)
+
+        comp = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=12)
+        small_win = comp.compress(struct.pack("<I", 19)) + comp.flush()
+        self.assertEqual(small_win[0], 0x48)
+        small_win_path = write_raw_lcr("small_win_zlib.IntLib", b"\x02" + small_win)
+        self.assertEqual(altium_reload._read_disk_intlib_component_count(small_win_path), 19)
+
+        # 2) Corrupt/invalid 0x02 payloads MUST return None (never unpack header bytes as a bogus u32!).
+        for label, bad_payload in (
+            ("short_0x02", b"\x02\x78"),
+            ("non_deflate_cmf", b"\x02\x99\x00\x00\x00\x00"),
+            ("bad_fcheck", b"\x02\x78\x00\x00\x00\x00"),
+            ("corrupt_deflate_body", b"\x02\x78\x9c\xff\xff\xff\xff"),
+            ("too_short_decompressed", b"\x02" + zlib.compress(b"\x01\x02", 6)),
+        ):
+            with self.subTest(label=label):
+                bad_path = write_raw_lcr(f"{label}.IntLib", bad_payload)
+                self.assertIsNone(altium_reload._read_disk_intlib_component_count(bad_path))
+
+        # 3) Uncompressed fallback validates structure: accepts valid empty/populated tables, rejects garbage.
+        empty_raw = write_raw_lcr("raw_empty.IntLib", struct.pack("<I", 0))
+        self.assertEqual(altium_reload._read_disk_intlib_component_count(empty_raw), 0)
+
+        def short_str(s: str) -> bytes:
+            b = s.encode("ascii")
+            return struct.pack("<IB", len(b) + 1, len(b)) + b
+
+        valid_raw_body = (
+            struct.pack("<I", 1)
+            + short_str("R1")
+            + short_str(":\\SchLib\\0.schlib")
+            + struct.pack("<I", 1)
+            + short_str("Desc")
+            + short_str("C:\\Lib.SchLib")
+            + struct.pack("<I", 0)
+        )
+        valid_raw = write_raw_lcr("raw_valid.IntLib", valid_raw_body)
+        self.assertEqual(altium_reload._read_disk_intlib_component_count(valid_raw), 1)
+
+        for label, garbage in (
+            ("truncated_count_only", struct.pack("<I", 5)),
+            ("trailing_after_zero", struct.pack("<I", 0) + b"extra"),
+            ("truncated_record", struct.pack("<I", 1) + b"\x10\x00\x00\x00abc"),
+            ("short_3_bytes", b"\x01\x02\x03"),
+        ):
+            with self.subTest(label=label):
+                bad_raw = write_raw_lcr(f"raw_{label}.IntLib", garbage)
+                self.assertIsNone(altium_reload._read_disk_intlib_component_count(bad_raw))
+
+        # 4) Transient PermissionError retries up to 3 attempts (100ms sleep) and succeeds when lock clears.
+        import altium_monkey.altium_ole as ole_mod
+
+        real_ole = ole_mod.AltiumOleFile
+        attempts = 0
+
+        def flaky_ole(path_str):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise _windows_lock_error(32)
+            return real_ole(path_str)
+
+        with (
+            patch.object(ole_mod, "AltiumOleFile", side_effect=flaky_ole),
+            patch.object(altium_reload.time, "sleep") as sleeper,
+        ):
+            self.assertEqual(altium_reload._read_disk_intlib_component_count(std_path), 42)
+        self.assertEqual(attempts, 3)
+        self.assertEqual(sleeper.call_count, 2)
+        sleeper.assert_called_with(0.1)
+
+        # Persistent PermissionError exhausts all 3 attempts and returns None cleanly.
+        with (
+            patch.object(ole_mod, "AltiumOleFile", side_effect=_windows_lock_error(32)) as fail_ole,
+            patch.object(altium_reload.time, "sleep") as sleeper,
+        ):
+            self.assertIsNone(altium_reload._read_disk_intlib_component_count(std_path))
+        self.assertEqual(fail_ole.call_count, 3)
+        self.assertEqual(sleeper.call_count, 2)
 
 
 class LibPkgParsingAndDiscovery(unittest.TestCase):
@@ -976,6 +1124,7 @@ class NativeIntLibCompilation(unittest.TestCase):
             pkg.resolve(),
             output,
             locker.exe_path,
+            source_paths=[pkg.with_suffix(".SchLib").resolve(), pkg.with_suffix(".PcbLib").resolve()],
             expected_component_count=1,
             min_output_mtime_ns=expected_min_mtime,
         )
@@ -1110,6 +1259,34 @@ class NativeIntLibCompilation(unittest.TestCase):
         self.assertEqual(retried.compile_backend, "native")
         self.assertFalse(retried.reloaded_in_altium)
 
+        # 3) B6: if initial RM probe misses (returns [] or errors) and 2x150ms retries still fail,
+        # refresh find_locking_processes once before deciding on AD delegation.
+        for label, first_probe in (
+            ("EmptyThenAltium", []),
+            ("ErrorThenAltium", OSError("transient RM error")),
+        ):
+            with self.subTest(label=label):
+                def refresh_runner(_cmd, work_dir):
+                    _write_minimal_intlib(output, 1)
+                    (work_dir / "status.txt").write_bytes(b"OK|wasOpen=0|closed=1|count=1|restored=-1|reopened=0\r\n")
+
+                with (
+                    patch("jlc2ad.intlib.os.replace", side_effect=_windows_lock_error(32)),
+                    patch("jlc2ad.intlib.time.sleep") as sleeper,
+                    patch.object(
+                        altium_reload, "find_locking_processes", side_effect=[first_probe, [locker]],
+                    ) as probe,
+                    patch.object(
+                        altium_reload, "compile_and_reload_in_altium",
+                        side_effect=partial(compile_and_reload_in_altium, runner=refresh_runner),
+                    ),
+                ):
+                    refreshed = compile_intlib(pkg)
+                self.assertEqual(probe.call_count, 2)
+                self.assertEqual(sleeper.call_count, 2)
+                self.assertEqual(refreshed.compile_backend, "altium")
+                self.assertTrue(refreshed.reloaded_in_altium)
+
     def test_compile_intlib_readonly_and_directory_acl_fail_fast_without_altium(self):
         pkg, output, locker = self._prepare_for_altium_reload("ReadOnlyPkg")
         original = output.read_bytes()
@@ -1140,6 +1317,36 @@ class NativeIntLibCompilation(unittest.TestCase):
                 compile_intlib(pkg)
         detect.assert_not_called()
         delegate.assert_not_called()
+
+        # B3: directory ACL denial during target.parent.mkdir or staging _exclusive_copy is classified cleanly.
+        with (
+            patch.object(Path, "mkdir", side_effect=_windows_lock_error(5)),
+            patch.object(altium_reload, "find_locking_processes") as detect,
+            patch.object(altium_reload, "compile_and_reload_in_altium") as delegate,
+        ):
+            with self.assertRaisesRegex(PermissionError, r"Cannot write .*: directory permission denied \(WinError 5\)"):
+                compile_intlib(pkg)
+        detect.assert_not_called()
+        delegate.assert_not_called()
+
+        with (
+            patch("jlc2ad.intlib._exclusive_copy", side_effect=_windows_lock_error(5)),
+            patch.object(altium_reload, "find_locking_processes") as detect,
+            patch.object(altium_reload, "compile_and_reload_in_altium") as delegate,
+        ):
+            with self.assertRaisesRegex(PermissionError, r"Cannot write .*: directory permission denied \(WinError 5\)"):
+                compile_intlib(pkg)
+        detect.assert_not_called()
+        delegate.assert_not_called()
+        self.assertEqual(list(output.parent.glob("*.jlc2adtmp")), [])
+
+        # Non-lock OSError (e.g. disk full) propagates as-is rather than being misclassified as directory ACL denial.
+        disk_full = OSError(28, "No space left on device")
+        disk_full.winerror = 112
+        with patch("jlc2ad.intlib._exclusive_copy", side_effect=disk_full):
+            with self.assertRaises(OSError) as ctx:
+                compile_intlib(pkg)
+        self.assertNotIn("directory permission denied", str(ctx.exception))
 
     def test_compile_intlib_cleans_failed_reload_artifacts_and_preserves_older_backup(self):
         pkg, output, locker = self._prepare_for_altium_reload("ReloadFailure")

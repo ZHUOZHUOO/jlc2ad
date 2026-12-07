@@ -62,6 +62,22 @@ def _format_compile_error(exc: Exception, *, altium_reload: bool) -> str:
     winerr = getattr(exc, "winerror", None)
     raw_lower = raw_msg.casefold()
 
+    if "not_installed_lock" in raw_lower:
+        if "avail=1" in raw_lower:
+            detail = (
+                "Altium Designer 当前通过非「已安装库（Installed Libraries）」途径占用了目标 .IntLib"
+                "（例如打开工程中的 Project Library 引用），已自动中止热重编以避免 Altium 弹出错误弹窗并卡死。"
+                "请先将该完全一致路径的 .IntLib 安装到 Altium 的 Installed Libraries 后重试，"
+                "或重启 Altium Designer 后执行原生编译。"
+            )
+        else:
+            detail = (
+                "Altium Designer 当前持有目标 .IntLib 的文件句柄，但该精确路径不在「已安装库（Installed Libraries）」中"
+                "（常见于已关闭工程/已卸载库的残留句柄、Project Library，或 NTFS 联接/subst 盘符别名路径不一致），"
+                "已自动中止热重编以避免 Altium 弹出错误弹窗并卡死。"
+                "请将该完全一致路径安装到 Altium 的 Installed Libraries，或重启 Altium Designer 后重试原生编译。"
+            )
+        return f"{detail}\n{raw_msg}"
     if "dirty_source_doc" in raw_lower:
         return (
             "Altium Designer 中有未保存修改的源库文档（.SchLib / .PcbLib），已自动中止以保护未保存的编辑。"
@@ -74,7 +90,7 @@ def _format_compile_error(exc: Exception, *, altium_reload: bool) -> str:
             "请取消该文件的只读属性后重试。\n"
             f"{raw_msg}"
         )
-    if "uac/uipi" in raw_lower or "elevation" in raw_lower:
+    if "uac/uipi" in raw_lower or "different elevation level" in raw_lower:
         return (
             "检测到 jlc2ad 与 Altium Designer 的运行权限不一致（管理员与普通用户存在 UAC/UIPI 隔离），无法通信。"
             "请使用与 Altium Designer 相同的权限启动 jlc2ad 后重试。\n"
@@ -105,8 +121,8 @@ def _format_compile_error(exc: Exception, *, altium_reload: bool) -> str:
     ):
         return (
             "Altium Designer 热重编后的器件数或产物与磁盘库不一致"
-            "（可能正以旧内存内容打开着 .SchLib）。"
-            "请在 Altium Designer 中关闭或重新加载已打开的 .SchLib 后重试。\n"
+            "（可能是 .LibPkg 存在编译错误，或正以旧内存内容打开着 .SchLib）。"
+            "请检查 Altium Designer 的 Messages 面板及 .LibPkg 编译错误，或关闭或重新加载已打开的 .SchLib 后重试。\n"
             f"{raw_msg}"
         )
     if "directory permission denied" in raw_lower:

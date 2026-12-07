@@ -343,7 +343,7 @@ class CommandLine(unittest.TestCase):
         self.assertEqual((status, err), (0, ""))
         for command in ("search", "import", "inspect", "list"):
             self.assertIn(command, out)
-        self.assertEqual(self._run("--version"), (0, "jlc2ad 1.3.1\n", ""))
+        self.assertEqual(self._run("--version"), (0, "jlc2ad 1.3.2\n", ""))
 
     def test_search_command_human_json_and_errors(self):
         from jlc2ad.models import SearchItem, SearchResult
@@ -937,6 +937,9 @@ def inspect_ui(window):
         time.sleep(0.15)
         assert window.evaluate_js('document.getElementById("run-inspect-btn").disabled') is False
         assert "预检桥接异常" in window.evaluate_js('document.getElementById("log-output").textContent')
+        # B5: .log-line preserves newline formatting from multi-line compile errors.
+        log_ws = window.evaluate_js('getComputedStyle(document.querySelector("#log-output .log-line")).whiteSpace')
+        assert log_ws == "pre-wrap", repr(log_ws)
 
         # 3) L1: clicking refresh sends forceRefresh=true to 2D and forceRefresh=false to 3D.
         window.evaluate_js('window.__pv2dCalls = []; window.__pv3dCalls = []; document.getElementById("pv-refresh-btn").click()')
@@ -1301,6 +1304,8 @@ if not result["ok"]:
         self.assertEqual(stale_job["status"], "error", stale_job)
         self.assertIn("关闭或重新加载", stale_job["error"])
         self.assertIn(".SchLib", stale_job["error"])
+        self.assertIn("Messages", stale_job["error"])
+        self.assertIn(".LibPkg", stale_job["error"])
         self.assertIn("instead of the expected 13", stale_job["error"])
         self.assertIn("关闭或重新加载", "\n".join(ev["message"] for ev in stale_job["events"]))
 
@@ -1387,6 +1392,16 @@ if not result["ok"]:
         # 3) Specific Chinese compile error classifications with newline separation.
         cases = (
             (
+                PermissionError("Cannot replace: Altium live reload failed: Altium script reported ERR|not_installed_lock|avail=1|C:\\Proj\\Demo.IntLib"),
+                "Installed Libraries",
+                "ERR|not_installed_lock|avail=1",
+            ),
+            (
+                PermissionError("Cannot replace: Altium live reload failed: Altium script reported ERR|not_installed_lock|avail=0|C:\\Proj\\Demo.IntLib"),
+                "残留句柄",
+                "ERR|not_installed_lock|avail=0",
+            ),
+            (
                 PermissionError("Cannot replace: Altium live reload failed: Altium script reported ERR|dirty_source_doc|C:\\Lib.SchLib"),
                 "未保存修改",
                 "ERR|dirty_source_doc",
@@ -1400,6 +1415,11 @@ if not result["ok"]:
                 PermissionError("Cannot replace Demo.IntLib: Altium Designer is running with a different elevation level (UAC/UIPI blocks script IPC)"),
                 "运行权限不一致",
                 "UAC/UIPI",
+            ),
+            (
+                PermissionError("Cannot replace Demo.IntLib: Altium Designer is running with a different elevation level"),
+                "运行权限不一致",
+                "different elevation level",
             ),
             (
                 PermissionError("Cannot replace Demo.IntLib: Altium live reload failed: Timed out waiting for Altium"),
@@ -1433,6 +1453,28 @@ if not result["ok"]:
                 self.assertIn(expected_zh, job["error"])
                 self.assertIn(expected_detail, job["error"])
                 self.assertIn("\n", job["error"])
+
+        # B5: a file path containing "Elevation_Sensor" must NOT be misclassified as UAC/UIPI mismatch.
+        elevation_path_exc = PermissionError(
+            r"Cannot replace C:\Projects\Elevation_Sensor\Elevation_Sensor.IntLib: "
+            "access was denied (file may be locked by another process) (WinError 32)."
+        )
+        with patch("jlc2ad.gui.compile_intlib", side_effect=elevation_path_exc):
+            elev_job = self._await_gui_job(
+                bridge,
+                bridge.start_compile_intlib({"libpkg_path": f'"{pkg}"', "altium_reload": True}),
+            )
+        self.assertEqual(elev_job["status"], "error", elev_job)
+        self.assertNotIn("运行权限不一致", elev_job["error"])
+        self.assertNotIn("UAC/UIPI", elev_job["error"])
+        self.assertIn("目标 .IntLib 文件无法覆盖", elev_job["error"])
+        self.assertIn("Elevation_Sensor", elev_job["error"])
+
+        # B5: verify styles.css declares white-space: pre-wrap for .log-line.
+        from jlc2ad.gui import _web_dir
+
+        css_text = (_web_dir() / "styles.css").read_text(encoding="utf-8")
+        self.assertRegex(css_text, r"\.log-line\s*\{[^}]*white-space:\s*pre-wrap;")
 
     def test_gui_webview_libpkg_detect_and_compile_flow(self):
         from jlc2ad.library import import_parts
@@ -1732,7 +1774,7 @@ def inspect_ui(window):
         window.evaluate_js(r'''
             (() => {
               window.__compileCalls = 0;
-              window.pywebview.api.get_app_info = async () => ({ ok: true, data: { name: "jlc2ad", version: "1.3.1" } });
+              window.pywebview.api.get_app_info = async () => ({ ok: true, data: { name: "jlc2ad", version: "1.3.2" } });
               window.pywebview.api.detect_libpkg = async () => ({
                 ok: true,
                 packages: [{

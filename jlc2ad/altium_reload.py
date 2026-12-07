@@ -17,7 +17,7 @@ import struct
 import subprocess
 import tempfile
 import time
-from typing import Callable
+from typing import Callable, Iterable
 import zlib
 
 
@@ -111,7 +111,7 @@ def _check_elevation_mismatch(target_handle: int, self_elevated: bool | None) ->
     target_elevated, err = _get_token_elevation(target_handle)
     if err == _ERROR_ACCESS_DENIED:
         # Standard user calling OpenProcessToken(TOKEN_QUERY) on an elevated process fails with ERROR_ACCESS_DENIED.
-        return self_elevated is not True
+        return self_elevated is False
     if target_elevated is not None and self_elevated is not None:
         return target_elevated != self_elevated
     return False
@@ -277,17 +277,53 @@ Begin
   End;
 End;
 
+Function Jlc2AdIsInstalledLibrary(IntMan : IIntegratedLibraryManager; TargetPath : WideString) : Boolean;
+Var
+  I : Integer;
+Begin
+  Result := False;
+  If IntMan = Nil Then Exit;
+  For I := 0 To IntMan.InstalledLibraryCount - 1 Do
+  Begin
+    If WideSameText(IntMan.InstalledLibraryPath(I), TargetPath) Then
+    Begin
+      Result := True;
+      Exit;
+    End;
+  End;
+End;
+
+Function Jlc2AdIsAvailableLibrary(IntMan : IIntegratedLibraryManager; TargetPath : WideString) : Boolean;
+Var
+  I : Integer;
+Begin
+  Result := False;
+  If IntMan = Nil Then Exit;
+  Try
+    For I := 0 To IntMan.AvailableLibraryCount - 1 Do
+    Begin
+      If WideSameText(IntMan.AvailableLibraryPath(I), TargetPath) Then
+      Begin
+        Result := True;
+        Exit;
+      End;
+    End;
+  Except
+    Result := False;
+  End;
+End;
+
 Function Jlc2AdCompileAndRefresh(CfgPath : WideString) : String;
 Var
   Cfg, ClosedKinds, ClosedPaths : TStringList;
-  LibPkgPath, IntLibPath, OrigPath, OrigDocPath, DocKindUpper, DocPath : WideString;
+  LibPkgPath, IntLibPath, SrcPath, OrigPath, OrigDocPath, DocKindUpper, DocPath : WideString;
   WS : IWorkspace;
   OrigFocused, TargetPrj, Focused : IProject;
   LogDoc : IDocument;
   OrigDoc, Doc, Reopened : IServerDocument;
   IntMan : IIntegratedLibraryManager;
   WasOpen, NeedRestorePrj : Boolean;
-  I, OpenFlag, ClosedFlag, Restored, Count, ReopenedCount : Integer;
+  I, AvailFlag, OpenFlag, ClosedFlag, Restored, Count, ReopenedCount : Integer;
 Begin
   Result := 'ERR|load_config|Could not load reload configuration';
   Try
@@ -298,18 +334,49 @@ Begin
       LibPkgPath := Trim(Cfg.Strings[0]);
       IntLibPath := Trim(Cfg.Strings[1]);
       If (LibPkgPath = '') Or (IntLibPath = '') Then Exit;
+
+      Result := 'ERR|workspace_unavailable|Altium workspace unavailable';
+      WS := GetWorkspace;
+      If WS = Nil Then Exit;
+
+      Result := 'ERR|intman_unavailable|Altium integrated library manager unavailable';
+      IntMan := IntegratedLibraryManager;
+      If IntMan = Nil Then Exit;
+      If Not Jlc2AdIsInstalledLibrary(IntMan, IntLibPath) Then
+      Begin
+        AvailFlag := 0;
+        If Jlc2AdIsAvailableLibrary(IntMan, IntLibPath) Then AvailFlag := 1;
+        Result := 'ERR|not_installed_lock|avail=' + IntToStr(AvailFlag) + '|' + IntLibPath;
+        Exit;
+      End;
+
+      Result := 'ERR|inspect_docs|Could not inspect open source documents';
+      If Client <> Nil Then
+      Begin
+        For I := 2 To Cfg.Count - 1 Do
+        Begin
+          SrcPath := Trim(Cfg.Strings[I]);
+          If (SrcPath <> '') And Client.IsDocumentOpen(SrcPath) Then
+          Begin
+            Doc := Client.GetDocumentByPath(SrcPath);
+            If Doc <> Nil Then
+              If Doc.Modified Then
+              Begin
+                Result := 'ERR|dirty_source_doc|' + SrcPath;
+                Exit;
+              End;
+          End;
+        End;
+      End;
     Finally
       Cfg.Free;
     End;
-
-    Result := 'ERR|workspace_unavailable|Altium workspace unavailable';
-    WS := GetWorkspace;
-    If WS = Nil Then Exit;
 
     OrigFocused := WS.DM_FocusedProject;
     OrigPath := '';
     If OrigFocused <> Nil Then OrigPath := Trim(OrigFocused.DM_ProjectFullPath);
     If WideSameText(OrigPath, 'Free Documents') Then OrigPath := '';
+    If (OrigPath <> '') And (Not FileExists(OrigPath)) Then OrigPath := '';
     NeedRestorePrj := (OrigPath <> '') And (Not WideSameText(OrigPath, LibPkgPath));
 
     OrigDoc := Nil;
@@ -560,25 +627,95 @@ def _sha256(path: Path) -> bytes:
         return hashlib.file_digest(source, "sha256").digest()
 
 
+def _parse_uncompressed_libcrossref_count(raw: bytes) -> int | None:
+    """Validate an uncompressed LibCrossRef.Txt payload and return its component count."""
+    total = len(raw)
+    if total < 4:
+        return None
+    pos = 0
+
+    def read_u32() -> int | None:
+        nonlocal pos
+        if pos + 4 > total:
+            return None
+        val = struct.unpack_from("<I", raw, pos)[0]
+        pos += 4
+        return val
+
+    def skip_short_str() -> bool:
+        nonlocal pos
+        blen = read_u32()
+        if blen is None or pos + blen > total:
+            return False
+        if blen > 0 and raw[pos] + 1 > blen:
+            return False
+        pos += blen
+        return True
+
+    count = read_u32()
+    if count is None or count > (total - pos) // 24:
+        return None
+    for _ in range(count):
+        if not (skip_short_str() and skip_short_str()):
+            return None
+        if read_u32() is None:
+            return None
+        if not (skip_short_str() and skip_short_str()):
+            return None
+        model_count = read_u32()
+        if model_count is None or model_count > (total - pos) // 12:
+            return None
+        for _ in range(model_count):
+            if not (skip_short_str() and skip_short_str()):
+                return None
+            has_src = read_u32()
+            if has_src is None or has_src not in (0, 1):
+                return None
+            if has_src and not (skip_short_str() and skip_short_str()):
+                return None
+    return count if pos == total else None
+
+
 def _read_disk_intlib_component_count(path: Path) -> int | None:
     """Best-effort read of the actual compiled component count from on-disk LibCrossRef.Txt."""
     try:
         from altium_monkey.altium_ole import AltiumOleFile
-
-        with AltiumOleFile(str(path)) as ole:
-            for entry in ole.listdir(streams=True, storages=False):
-                if "/".join(entry).casefold() == "libcrossref.txt":
-                    raw = ole.openstream(entry)
-                    if len(raw) >= 3 and raw[0] == 0x02 and raw[1:2] == b"\x78":
-                        data = zlib.decompress(raw[1:])
-                    else:
-                        data = raw
-                    if len(data) >= 4:
-                        return struct.unpack_from("<I", data, 0)[0]
-                    return None
     except Exception:
         return None
-    return None
+
+    raw: bytes | None = None
+    for attempt in range(3):
+        try:
+            with AltiumOleFile(str(path)) as ole:
+                for entry in ole.listdir(streams=True, storages=False):
+                    if "/".join(entry).casefold() == "libcrossref.txt":
+                        raw = ole.openstream(entry)
+                        break
+            break
+        except OSError:
+            if attempt + 1 < 3:
+                time.sleep(0.1)
+                continue
+            return None
+        except Exception:
+            return None
+
+    if not raw:
+        return None
+    if raw[:1] == b"\x02":
+        if len(raw) < 3:
+            return None
+        cmf, flg = raw[1], raw[2]
+        if (cmf & 0x0F) != 8 or ((cmf << 8) | flg) % 31 != 0:
+            return None
+        try:
+            data = zlib.decompress(raw[1:])
+        except zlib.error:
+            return None
+        if len(data) >= 4:
+            return struct.unpack_from("<I", data, 0)[0]
+        return None
+    return _parse_uncompressed_libcrossref_count(raw)
 
 
 def _status_flag(value: str) -> bool | None:
@@ -688,6 +825,7 @@ def compile_and_reload_in_altium(
     target_intlib_path: Path | str,
     x2_exe_path: Path | str,
     *,
+    source_paths: Iterable[Path | str] = (),
     expected_component_count: int | None = None,
     min_output_mtime_ns: int | None = None,
     timeout_seconds: float = 120.0,
@@ -712,7 +850,18 @@ def compile_and_reload_in_altium(
     try:
         config = work_dir / "cfg.txt"
         status_path = work_dir / "status.txt"
-        config.write_bytes(BOM_UTF16_LE + f"{libpkg}\r\n{target}\r\n".encode("utf-16-le"))
+        config_lines = [str(libpkg), str(target)]
+        seen_sources: set[str] = set()
+        for raw_src in source_paths:
+            text = str(raw_src).strip()
+            if not text:
+                continue
+            src_abs = os.path.abspath(text)
+            key = os.path.normcase(src_abs)
+            if key not in seen_sources:
+                seen_sources.add(key)
+                config_lines.append(src_abs)
+        config.write_bytes(BOM_UTF16_LE + ("\r\n".join(config_lines) + "\r\n").encode("utf-16-le"))
         routed_script_str = str(routed_script)
         pascal = _make_delphi_script(
             routed_script.with_name(config.name),
@@ -786,8 +935,8 @@ def compile_and_reload_in_altium(
     ):
         raise PermissionError(
             f"Altium compiled {effective_count} component(s) instead of the expected {expected_component_count} "
-            f"(an edited .SchLib may be open with stale in-memory contents in Altium — close or reload "
-            f"the .SchLib in Altium and retry): {target}"
+            f"(an edited .SchLib may be open with stale in-memory contents or the .LibPkg has compile errors — "
+            f"check Altium's Messages panel or close or reload the .SchLib in Altium and retry): {target}"
         )
 
     changed = (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size)

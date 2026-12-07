@@ -6,7 +6,7 @@
 
 **jlc2ad** 是一款面向 Altium Designer 的嘉立创（LCSC / EasyEDA）元器件联网搜索、在线高保真预览与原生库入库工具。支持在现代三栏桌面工作台中实时浏览原理图、分层 PCB 封装与 3D 模型，直接无损合并到已有 `.SchLib` / `.PcbLib`（自动嵌入原始高精度 STEP），并支持无需启动 Altium Designer 直接将 `.LibPkg` 原生编译为 `.IntLib` 集成库，同时提供完整的命令行（CLI）接口供脚本与 AI 操控，**全程零缓存、零中间文件残留**。
 
-> **免安装直接下载**：前往 **[GitHub Releases 最新版本](https://github.com/ZHUOZHUOO/jlc2ad/releases/latest)**，或直接下载当前便携版 **[jlc2ad-v1.3.1-win64.zip](https://github.com/ZHUOZHUOO/jlc2ad/releases/download/v1.3.1/jlc2ad-v1.3.1-win64.zip)**（Windows 10/11 64 位，无需安装 Python 或 Altium Designer）。
+> **免安装直接下载**：前往 **[GitHub Releases 最新版本](https://github.com/ZHUOZHUOO/jlc2ad/releases/latest)**，或直接下载当前便携版 **[jlc2ad-v1.3.2-win64.zip](https://github.com/ZHUOZHUOO/jlc2ad/releases/download/v1.3.2/jlc2ad-v1.3.2-win64.zip)**（Windows 10/11 64 位，无需安装 Python 或 Altium Designer）。
 
 ---
 
@@ -27,7 +27,7 @@
 ## 快速上手（便携绿色版）
 
 ### 第一步：下载与解压
-1. 从 [Releases 页面](https://github.com/ZHUOZHUOO/jlc2ad/releases/latest) 下载 `jlc2ad-v1.3.1-win64.zip`。
+1. 从 [Releases 页面](https://github.com/ZHUOZHUOO/jlc2ad/releases/latest) 下载 `jlc2ad-v1.3.2-win64.zip`。
 2. **解压整个 `jlc2ad/` 文件夹**到任意本地路径（例如 `D:\Tools\jlc2ad\`）。
    > 请保留目录内同级的 `_internal/` 文件夹，不要只单独拷贝 `.exe` 文件。
 3. 系统要求：**Windows 10 / 11（64 位）**，桌面端直接复用系统内置的 **Microsoft Edge WebView2 Runtime**（Win11 及常规更新后的 Win10 均已自带），全本地资源运行、零外部 CDN。
@@ -139,7 +139,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m jlc2ad.gui --self-test
 ```
 
-测试套件包含 169 项离线回归与集成用例，基于 12 颗真实器件快照并通过 OpenCASCADE 在系统临时目录生成测试 STEP，完整覆盖搜索、预览、精确无损与非铜层曲面逼近、双节点竞速、封装叠加、历史 `.PcbLib` OLE 无损合并、已有 `.SchLib` 重复字段兼容开关、原生 `.LibPkg` 发现与 `.IntLib` 编译、AD 热重编的模拟调用、合并事务、CLI 与 WebView2 抽屉布局。
+测试套件包含 171 项离线回归与集成用例，基于 12 颗真实器件快照并通过 OpenCASCADE 在系统临时目录生成测试 STEP，完整覆盖搜索、预览、精确无损与非铜层曲面逼近、双节点竞速、封装叠加、历史 `.PcbLib` OLE 无损合并、已有 `.SchLib` 重复字段兼容开关、原生 `.LibPkg` 发现与 `.IntLib` 编译、AD 热重编的模拟调用、合并事务、CLI 与 WebView2 抽屉布局。
 
 ### 自行构建 Windows 便携 EXE
 

@@ -1141,6 +1141,15 @@ def _readonly_error(target: Path) -> PermissionError:
     )
 
 
+def _directory_permission_error(target: Path, exc: OSError) -> PermissionError:
+    winerr = getattr(exc, "winerror", None)
+    code = f" (WinError {winerr})" if winerr is not None else ""
+    return PermissionError(
+        f"Cannot write {target}: directory permission denied{code}. "
+        f"Check write permissions on {target.parent} and retry."
+    )
+
+
 def _files_identical(path_a: Path, path_b: Path) -> bool:
     try:
         stat_a = path_a.stat()
@@ -1227,9 +1236,10 @@ def _reload_locked_intlib(
         assert exe_path is not None
         try:
             return altium_reload_api.compile_and_reload_in_altium(
-                Path(info.libpkg_path),
+                _logical_path(info.libpkg_path),
                 target,
                 exe_path,
+                source_paths=[_logical_path(p) for p in (*info.schlib_paths, *info.pcblib_paths)],
                 expected_component_count=expected_components,
                 min_output_mtime_ns=min_output_mtime_ns,
             )
@@ -1259,10 +1269,20 @@ def _publish_intlib(
     with _publish_locks([target]):
         if target.exists() and _is_file_readonly(target):
             raise _readonly_error(target)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            if _is_windows_lock_error(exc):
+                raise _directory_permission_error(target, exc) from exc
+            raise
         pending = target.with_name(f"{target.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.jlc2adtmp")
         try:
-            _exclusive_copy(staged_path, pending)
+            try:
+                _exclusive_copy(staged_path, pending)
+            except OSError as exc:
+                if _is_windows_lock_error(exc):
+                    raise _directory_permission_error(target, exc) from exc
+                raise
             if backup and target.is_file():
                 backup_path = _create_backup(target)
             try:
@@ -1271,12 +1291,7 @@ def _publish_intlib(
                 if not _is_windows_lock_error(exc):
                     raise
                 if not target.exists():
-                    winerr = getattr(exc, "winerror", None)
-                    code = f" (WinError {winerr})" if winerr is not None else ""
-                    raise PermissionError(
-                        f"Cannot write {target}: directory permission denied{code}. "
-                        f"Check write permissions on {target.parent} and retry."
-                    ) from exc
+                    raise _directory_permission_error(target, exc) from exc
                 if _is_file_readonly(target):
                     raise _readonly_error(target) from exc
 
@@ -1302,6 +1317,13 @@ def _publish_intlib(
                             if not _is_windows_lock_error(retry_exc):
                                 raise
                             last_exc = retry_exc
+                    if not replaced and (not lockers or inspect_error is not None):
+                        try:
+                            lockers = altium_reload_api.find_locking_processes(target)
+                            inspect_error = None
+                        except OSError as refresh_exc:
+                            lockers = []
+                            inspect_error = refresh_exc
 
                 if not replaced:
                     pending.unlink(missing_ok=True)
