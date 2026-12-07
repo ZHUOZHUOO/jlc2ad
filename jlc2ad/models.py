@@ -241,3 +241,5 @@ class IntLibCompileResult:
     backup_path: str | None = None
     elapsed_seconds: float = 0.0
     warnings: list[str] = field(default_factory=list)
+    compile_backend: str = "native"
+    reloaded_in_altium: bool = False

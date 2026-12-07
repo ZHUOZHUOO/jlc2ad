@@ -27,6 +27,7 @@ from altium_monkey.altium_ole import (
 )
 from altium_monkey.altium_pcblib import _sanitize_ole_name
 
+from . import altium_reload as altium_reload_api
 from .library import _exclusive_copy, _publish_locks
 from .models import IntLibCompileResult, LibPkgDocument, LibPkgInfo
 from .pcblib_merge import (
@@ -1100,10 +1101,71 @@ def _is_windows_lock_error(exc: OSError) -> bool:
     return getattr(exc, "winerror", None) in _WINDOWS_LOCK_ERRORS
 
 
-def _publish_intlib(staged_path: Path, output_path: Path, *, backup: bool) -> str | None:
-    target = _canonical_path(output_path)
+def _reload_locked_intlib(
+    target: Path,
+    info: LibPkgInfo,
+    lock_error: OSError,
+    *,
+    enabled: bool,
+    expected_components: int,
+) -> altium_reload_api.AltiumReloadResult:
+    winerr = getattr(lock_error, "winerror", None)
+    code = f" (WinError {winerr})" if winerr is not None else ""
+    try:
+        lockers = altium_reload_api.find_locking_processes(target)
+        locker_names = ", ".join(
+            f"{process.exe_path.name if process.exe_path else process.app_name or 'unknown process'} "
+            f"(PID {process.pid})" for process in lockers
+        ) or "none identified"
+    except OSError as exc:
+        lockers = []
+        locker_names = f"inspection failed: {exc}"
+
+    context = (
+        f"Cannot replace {target}: access was denied (file may be locked by another process){code}. "
+        f"Locking processes: {locker_names}."
+    )
+    if not enabled:
+        reason = "Altium Designer live reload is disabled. Enable --altium-reload or the workbench option."
+    elif _norm_path_key(target) != _norm_path_key(info.output_intlib_path):
+        reason = (
+            f"Altium live reload requires the .LibPkg default output ({info.output_intlib_path}). "
+            "Remove the custom --output."
+        )
+    elif info.relocated_documents:
+        reason = "The .LibPkg has stale relocated document paths. Fix the paths in Altium Designer."
+    elif any(not process.is_altium or process.exe_path is None for process in lockers):
+        reason = "Altium live reload requires every locking process to be an identified Altium Designer instance."
+    elif not lockers:
+        reason = "Could not resolve a running Altium Designer executable (X2.exe or DXP.exe)."
+    else:
+        exe_path = lockers[0].exe_path
+        assert exe_path is not None
+        try:
+            return altium_reload_api.compile_and_reload_in_altium(
+                Path(info.libpkg_path), target, exe_path, expected_component_count=expected_components,
+            )
+        except OSError as exc:
+            raise PermissionError(
+                f"{context} Altium live reload failed: {exc}. Check the project in Altium Designer."
+            ) from exc
+
+    raise PermissionError(
+        f"{context} {reason} Close or unload the .IntLib in the locking application and retry native compilation."
+    ) from lock_error
+
+
+def _publish_intlib(
+    staged_path: Path,
+    target: Path,
+    *,
+    backup: bool,
+    info: LibPkgInfo,
+    altium_reload: bool,
+    expected_components: int,
+) -> tuple[str | None, altium_reload_api.AltiumReloadResult | None]:
     backup_path: Path | None = None
-    pending: Path | None = None
+    reload_result = None
 
     with _publish_locks([target]):
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1114,25 +1176,21 @@ def _publish_intlib(staged_path: Path, output_path: Path, *, backup: bool) -> st
                 backup_path = _create_backup(target)
             try:
                 os.replace(pending, target)
-                pending = None
             except OSError as exc:
-                if backup_path is not None:
-                    backup_path.unlink(missing_ok=True)
-                    backup_path = None
-                if _is_windows_lock_error(exc):
-                    winerr = getattr(exc, "winerror", None)
-                    code_hint = f" (WinError {winerr})" if winerr is not None else ""
-                    raise PermissionError(
-                        f"Cannot replace {target}: the file is locked by another process "
-                        f"(likely Altium Designer). Close or uninstall this .IntLib in Altium Designer "
-                        f"and retry.{code_hint}"
-                    ) from exc
-                raise
-        finally:
-            if pending is not None:
+                if not _is_windows_lock_error(exc):
+                    raise
                 pending.unlink(missing_ok=True)
+                reload_result = _reload_locked_intlib(
+                    target, info, exc, enabled=altium_reload, expected_components=expected_components,
+                )
+        except BaseException:
+            if backup_path is not None:
+                backup_path.unlink(missing_ok=True)
+            raise
+        finally:
+            pending.unlink(missing_ok=True)
 
-    return str(backup_path) if backup_path is not None else None
+    return (str(backup_path) if backup_path is not None else None), reload_result
 
 
 def compile_intlib(
@@ -1141,8 +1199,9 @@ def compile_intlib(
     output_path: Path | str | None = None,
     backup: bool = False,
     allow_duplicate_fields: bool = True,
+    altium_reload: bool = True,
 ) -> IntLibCompileResult:
-    """Compile an Altium .LibPkg into a native OLE v3 .IntLib package."""
+    """Compile a native .IntLib, delegating an Altium-held output lock when enabled."""
     started = time.perf_counter()
     info = parse_libpkg(libpkg_path)
     target_path = _canonical_path(output_path) if output_path is not None else Path(info.output_intlib_path)
@@ -1255,9 +1314,16 @@ def compile_intlib(
             expected_param_records=expected_param_records,
         )
 
-        # 5. Atomic publish with optional .bak backup & Windows lock detection.
-        backup_path = _publish_intlib(staged_path, target_path, backup=backup)
-        output_size = target_path.stat().st_size
+        # 5. Atomically publish, or let the running Altium replace its locked output.
+        backup_path, reload_result = _publish_intlib(
+            staged_path, target_path, backup=backup, info=info,
+            altium_reload=altium_reload, expected_components=len(components),
+        )
+        output_size = reload_result.output_size_bytes if reload_result else target_path.stat().st_size
+        if reload_result and reload_result.restored is False:
+            warnings.append(
+                "Altium compiled and refreshed the library, but could not restore the previously focused project."
+            )
 
     if missing_footprints:
         preview = ", ".join(missing_footprints[:5])
@@ -1280,6 +1346,8 @@ def compile_intlib(
         backup_path=backup_path,
         elapsed_seconds=elapsed,
         warnings=list(dict.fromkeys(warnings)),
+        compile_backend="altium" if reload_result else "native",
+        reloaded_in_altium=reload_result is not None,
     )
 
 

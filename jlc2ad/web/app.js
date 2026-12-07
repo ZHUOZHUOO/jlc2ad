@@ -1565,6 +1565,7 @@
         libpkg_path: pkg.libpkg_path,
         backup: $("opt-backup").checked,
         allow_duplicate_fields: $("opt-allow-dup-fields").checked,
+        altium_reload: $("opt-altium-reload").checked,
       });
     } catch (err) {
       setBusy(false);
@@ -1596,7 +1597,8 @@
         const compCount = res ? res.component_count : 0;
         const fpCount = res ? res.linked_footprint_count : 0;
         const secs = res && typeof res.elapsed_seconds === "number" ? res.elapsed_seconds.toFixed(2) : "0.00";
-        setStatus(`集成库编译完成：${outName}（${compCount} 器件 / ${fpCount} 封装，${secs}s）`);
+        const completion = res?.compile_backend === "altium" ? "AD 热重编并刷新完成" : "集成库编译完成";
+        setStatus(`${completion}：${outName}（${compCount} 器件 / ${fpCount} 封装，${secs}s）`);
         scheduleLibPkgDetect(true);
       },
       (errMsg) => {

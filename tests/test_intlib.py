@@ -1,8 +1,9 @@
-"""Offline unit and CLI tests for .LibPkg discovery and native .IntLib compilation."""
+"""Offline tests for .LibPkg discovery, .IntLib compilation, and Altium reload."""
 
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 import hashlib
 from io import StringIO
 import json
@@ -18,7 +19,8 @@ from altium_monkey.altium_intlib import AltiumIntLib
 from altium_monkey.altium_ole import AltiumOleFile, AltiumOleWriter
 from altium_monkey.altium_schlib_container import SCHLIB_V5_HEADER
 
-from jlc2ad import intlib as intlib_mod
+from jlc2ad import altium_reload, intlib as intlib_mod
+from jlc2ad.altium_reload import LockingProcess, compile_and_reload_in_altium
 from jlc2ad.cli import main
 from jlc2ad.intlib import compile_intlib, discover_libpkg, parse_libpkg
 from jlc2ad.library import import_parts
@@ -62,6 +64,130 @@ def _parse_params_records(data: bytes) -> list[bytes]:
         records.append(data[pos : pos + rlen])
         pos += rlen
     return records
+
+
+def _windows_lock_error(winerror: int = 5) -> PermissionError:
+    error = PermissionError(13, "The process cannot access the file")
+    error.winerror = winerror
+    return error
+
+
+class AltiumReloadTests(unittest.TestCase):
+    def setUp(self):
+        scratch = TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.pkg = self.root / "连接器 工程.LibPkg"
+        self.output = self.root / "Project Outputs for 连接器" / "连接器.IntLib"
+        self.output.parent.mkdir()
+        self.output.write_bytes(b"before")
+        self.exe = self.root / "Altium Designer 26" / "X2.EXE"
+        self.run_dirs: list[Path] = []
+        self.addCleanup(self._assert_no_run_dirs)
+
+    def _assert_no_run_dirs(self):
+        for path in self.run_dirs:
+            self.assertFalse(path.exists(), path)
+
+    def _run(self, runner, **kwargs):
+        def record_runner(command, work_dir):
+            self.run_dirs.append(work_dir)
+            runner(command, work_dir)
+
+        return compile_and_reload_in_altium(
+            self.pkg, self.output, self.exe, runner=record_runner, **kwargs,
+        )
+
+    def test_delphiscript_and_config_paths_and_changed_output(self):
+        def runner(command, work_dir):
+            self.assertEqual(len(command), 2)
+            self.assertEqual(command[0], str(self.exe))
+            self.assertTrue(command[1].startswith("-RScriptingSystem:RunScriptFile(FileName="))
+            self.assertTrue(command[1].endswith("|ProcName=Jlc2AdCompileAndReload)"))
+            script, = work_dir.glob("*.pas")
+            pascal = script.read_text(encoding="ascii")
+            config = (work_dir / "cfg.txt").read_bytes()
+            self.assertTrue(config.startswith(b"\xff\xfe"))
+            self.assertEqual(config[2:].decode("utf-16-le").splitlines(), [str(self.pkg), str(self.output)])
+            self.assertIn("TStringList.Create", pascal)
+            self.assertIn("LoadFromFile", pascal)
+            self.assertIn("DM_Projects", pascal)
+            self.assertIn("DM_FocusedProject", pascal)
+            self.assertIn("OrigFocused", pascal)
+            self.assertIn("focus_mismatch", pascal)
+            self.assertLess(pascal.index("focus_mismatch"), pascal.index("WorkspaceManager:Compile"))
+            self.assertRegex(pascal.casefold(), r"not wasopen")
+            self.assertLess(pascal.index("WorkspaceManager:CloseObject"), pascal.rindex("WorkspaceManager:OpenObject"))
+            self.assertLess(
+                pascal.rindex("WorkspaceManager:OpenObject"), pascal.index("IntegratedLibrary:RefreshInstalledLibraries"),
+            )
+            self.assertIn("GetComponentCount", pascal)
+            self.output.write_bytes(b"compiled by Altium")
+            (work_dir / "status.txt").write_bytes(b"OK|wasOpen=0|count=1|restored=1\r\n")
+
+        result = self._run(runner, expected_component_count=1)
+        self.assertEqual(result.output_size_bytes, len(b"compiled by Altium"))
+        self.assertEqual(result.component_count, 1)
+        self.assertIs(result.was_open, False)
+        self.assertIs(result.restored, True)
+
+    def test_full_script_path_when_short_names_are_unavailable(self):
+        temp_parent = self.root / "临时 脚本"
+        temp_parent.mkdir()
+
+        def runner(command, work_dir):
+            script, = work_dir.glob("*.pas")
+            self.assertEqual(work_dir.parent, temp_parent)
+            self.assertIn(f"FileName={script}|", command[1])
+            self.assertTrue(script.read_bytes().isascii())
+            self.output.write_bytes(b"new")
+            (work_dir / "status.txt").write_bytes(b"OK|wasOpen=1|count=1|restored=1\r\n")
+
+        with (
+            patch.object(altium_reload.tempfile, "tempdir", temp_parent),
+            patch.object(altium_reload, "_short_path", side_effect=lambda path: path),
+        ):
+            self._run(runner, expected_component_count=1)
+
+    def test_same_size_and_mtime_use_content_fingerprint(self):
+        def runner(_command, work_dir):
+            stat = self.output.stat()
+            self.output.write_bytes(b"after!")
+            os.utime(self.output, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertEqual(self.output.stat().st_mtime_ns, stat.st_mtime_ns)
+            self.assertEqual(self.output.stat().st_size, stat.st_size)
+            (work_dir / "status.txt").write_bytes(b"OK|wasOpen=1|count=-1|restored=-1\r\n")
+
+        self.assertEqual(self._run(runner, expected_component_count=1).output_size_bytes, 6)
+
+    def test_unchanged_output_requires_positive_matching_component_count(self):
+        for count in (2, 0, 1):
+            def runner(_command, work_dir):
+                (work_dir / "status.txt").write_text(f"OK|wasOpen=1|count={count}|restored=1\n", encoding="ascii")
+
+            with self.subTest(count=count):
+                if count == 2:
+                    result = self._run(runner, expected_component_count=2)
+                    self.assertEqual(result.component_count, 2)
+                else:
+                    with self.assertRaises(PermissionError):
+                        self._run(runner, expected_component_count=2)
+
+    def test_success_status_requires_existing_output(self):
+        def runner(_command, work_dir):
+            self.output.unlink()
+            (work_dir / "status.txt").write_bytes(b"OK|wasOpen=0|count=2|restored=1\r\n")
+
+        with self.assertRaises(PermissionError):
+            self._run(runner, expected_component_count=2)
+
+    def test_output_change_does_not_override_error_status(self):
+        def runner(_command, work_dir):
+            self.output.write_bytes(b"changed before refresh failed")
+            (work_dir / "status.txt").write_bytes(b"ERR|refresh_libraries|Could not refresh installed libraries\r\n")
+
+        with self.assertRaisesRegex(PermissionError, "refresh_libraries"):
+            self._run(runner, expected_component_count=1)
 
 
 class LibPkgParsingAndDiscovery(unittest.TestCase):
@@ -245,6 +371,8 @@ class NativeIntLibCompilation(unittest.TestCase):
         self.assertEqual(result.missing_footprints, [])
         self.assertIsNone(result.backup_path)
         self.assertEqual(result.output_size_bytes, out_path.stat().st_size)
+        self.assertEqual(result.compile_backend, "native")
+        self.assertFalse(result.reloaded_in_altium)
 
         # Verify raw OLE structure, zero CLSID, exact compressed streams, and Parameters   .bin
         with AltiumOleFile(str(out_path)) as ole:
@@ -418,9 +546,10 @@ class NativeIntLibCompilation(unittest.TestCase):
         out_path = Path(first.intlib_path)
         original_bytes = out_path.read_bytes()
 
-        lock_exc = PermissionError(13, "The process cannot access the file")
-        lock_exc.winerror = 32
-        with patch("jlc2ad.intlib.os.replace", side_effect=lock_exc):
+        with (
+            patch("jlc2ad.intlib.os.replace", side_effect=_windows_lock_error(32)),
+            patch.object(altium_reload, "find_locking_processes", return_value=[]),
+        ):
             with self.assertRaises(PermissionError) as ctx:
                 compile_intlib(pkg, backup=True)
 
@@ -430,6 +559,121 @@ class NativeIntLibCompilation(unittest.TestCase):
         self.assertEqual(out_path.read_bytes(), original_bytes)
         leftovers = [p.name for p in out_path.parent.iterdir()]
         self.assertEqual(leftovers, [out_path.name])
+
+    def _prepare_for_altium_reload(self, name: str, **compile_options):
+        folder = self.root / name
+        self._build_fixture_pair(folder, name, ["C14663"])
+        pkg = _write_libpkg(folder / f"{name}.LibPkg", [f"{name}.SchLib", f"{name}.PcbLib"])
+        output = Path(compile_intlib(pkg, **compile_options).intlib_path)
+        locker = LockingProcess(42, "Altium Designer", self.root / "Altium Designer" / "X2.EXE", True)
+        return pkg, output, locker
+
+    def test_compile_intlib_delegates_altium_lock_and_retains_backup(self):
+        pkg, output, locker = self._prepare_for_altium_reload("HotReloadPkg")
+        original = output.read_bytes()
+        compiled = original + b"Altium output"
+        run_dirs = []
+
+        def runner(command, work_dir):
+            run_dirs.append(work_dir)
+            self.assertEqual(command[0], str(locker.exe_path))
+            self.assertEqual(output.with_name(f"{output.name}.bak").read_bytes(), original)
+            self.assertEqual(list(output.parent.glob("*.jlc2adtmp")), [])
+            output.write_bytes(compiled)
+            (work_dir / "status.txt").write_bytes(b"OK|wasOpen=0|count=1|restored=1\r\n")
+
+        with (
+            patch("jlc2ad.intlib.os.replace", side_effect=_windows_lock_error()),
+            patch.object(altium_reload, "find_locking_processes", return_value=[locker]) as detect,
+            patch.object(
+                altium_reload, "compile_and_reload_in_altium",
+                side_effect=partial(compile_and_reload_in_altium, runner=runner),
+            ) as delegate,
+        ):
+            result = compile_intlib(pkg, backup=True)
+
+        detect.assert_called_once_with(output)
+        delegate.assert_called_once_with(pkg.resolve(), output, locker.exe_path, expected_component_count=1)
+        self.assertEqual(result.compile_backend, "altium")
+        self.assertTrue(result.reloaded_in_altium)
+        self.assertEqual(result.component_count, 1)
+        self.assertEqual(result.linked_footprint_count, 1)
+        self.assertEqual(result.output_size_bytes, len(compiled))
+        self.assertEqual(output.read_bytes(), compiled)
+        self.assertIsNotNone(result.backup_path)
+        self.assertEqual(Path(result.backup_path).read_bytes(), original)
+        self.assertFalse(run_dirs[0].exists())
+
+    def test_compile_intlib_checks_altium_reload_preconditions(self):
+        for name, expected in (
+            ("Disabled", r"X2\.EXE.*disabled.*--altium-reload"),
+            ("NonAltium", r"X2\.EXE.*Other\.exe.*requires every locking process"),
+            ("Unresolved", r"Unknown Locker.*requires every locking process"),
+            ("CustomOutput", r"X2\.EXE.*default output.*custom --output"),
+            ("Relocated", r"X2\.EXE.*stale relocated.*Fix the paths"),
+        ):
+            options = {}
+            if name == "CustomOutput":
+                options["output_path"] = self.root / name / "Custom Output.IntLib"
+            pkg, output, locker = self._prepare_for_altium_reload(name, **options)
+            lockers = [locker]
+            if name == "NonAltium":
+                lockers.append(LockingProcess(43, "Other", self.root / "Other.exe", False))
+            elif name == "Unresolved":
+                lockers.append(LockingProcess(44, "Unknown Locker", None, False))
+            elif name == "Disabled":
+                options["altium_reload"] = False
+            elif name == "Relocated":
+                _write_libpkg(pkg, [str(self.root / "previous" / f"{name}.SchLib"), f"{name}.PcbLib"])
+                self.assertEqual(len(parse_libpkg(pkg).relocated_documents), 1)
+            original = output.read_bytes()
+            initial_entries = set(output.parent.iterdir())
+            with (
+                self.subTest(name=name),
+                patch("jlc2ad.intlib.os.replace", side_effect=_windows_lock_error()),
+                patch.object(altium_reload, "find_locking_processes", return_value=lockers),
+                patch.object(altium_reload, "compile_and_reload_in_altium") as delegate,
+            ):
+                with self.assertRaisesRegex(PermissionError, expected):
+                    compile_intlib(pkg, backup=True, **options)
+                delegate.assert_not_called()
+                self.assertEqual(output.read_bytes(), original)
+                self.assertEqual(set(output.parent.iterdir()), initial_entries)
+
+    def test_compile_intlib_cleans_failed_reload_artifacts_and_preserves_older_backup(self):
+        pkg, output, locker = self._prepare_for_altium_reload("ReloadFailure")
+        old_backup = output.with_name(f"{output.name}.bak")
+        old_backup.write_bytes(b"earlier successful backup")
+        original = output.read_bytes()
+        run_dirs = []
+        for status, expected in (
+            (b"ERR|focus_mismatch|Different.PrjPcb\r\n", "focus_mismatch"),
+            (b"OK|wasOpen=0|count=1|restored=1", r"(?i)timed out"),
+            (None, r"(?i)timed out"),
+        ):
+            def runner(_command, work_dir):
+                run_dirs.append(work_dir)
+                backups = sorted(output.parent.glob("*.bak"))
+                self.assertEqual(len(backups), 2)
+                self.assertEqual(next(path for path in backups if path != old_backup).read_bytes(), original)
+                if status is not None:
+                    (work_dir / "status.txt").write_bytes(status)
+
+            with (
+                self.subTest(status=status),
+                patch("jlc2ad.intlib.os.replace", side_effect=_windows_lock_error()),
+                patch.object(altium_reload, "find_locking_processes", return_value=[locker]),
+                patch.object(
+                    altium_reload, "compile_and_reload_in_altium",
+                    side_effect=partial(compile_and_reload_in_altium, runner=runner, timeout_seconds=0.05),
+                ),
+            ):
+                with self.assertRaisesRegex(PermissionError, expected):
+                    compile_intlib(pkg, backup=True)
+                self.assertEqual(set(output.parent.iterdir()), {output, old_backup})
+                self.assertEqual(old_backup.read_bytes(), b"earlier successful backup")
+                self.assertEqual(output.read_bytes(), original)
+                self.assertFalse(run_dirs[-1].exists())
 
 
 class IntLibCliIntegration(unittest.TestCase):

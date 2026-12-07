@@ -20,6 +20,7 @@ from altium_monkey.altium_schlib_container import SCHLIB_V5_HEADER
 from jlc2ad import cli
 from jlc2ad.cli import main
 from jlc2ad.fetch import fetch_part, normalize_part_id, parse_part_list
+from jlc2ad.models import ImportSummary, IntLibCompileResult
 from jlc2ad.style import DEFAULT_STYLE_PROFILE, load_style_profile
 from test_fixtures import fixture_data, fixture_part
 
@@ -175,6 +176,71 @@ class CommandLine(unittest.TestCase):
                 return snap["data"]
             time.sleep(0.02)
         self.fail("GUI import did not finish within 10 seconds")
+
+    def test_compile_altium_reload_options_and_reporting(self):
+        pkg = self.root / "Parts.LibPkg"
+        target = self.root / "Parts.IntLib"
+        for flags, enabled, json_output in (
+            ((), True, False),
+            (("--altium-reload",), True, True),
+            (("--no-altium-reload",), False, True),
+        ):
+            with self.subTest(flags=flags):
+                backend = "altium" if enabled else "native"
+                result = IntLibCompileResult(
+                    str(pkg), str(target), compile_backend=backend, reloaded_in_altium=enabled,
+                )
+                args = ("--json",) if json_output else ()
+                with patch("jlc2ad.intlib.compile_intlib", return_value=result) as compile_mock:
+                    status, out, err = self._run("compile", "--libpkg", pkg, *flags, *args)
+                self.assertEqual((status, err), (0, ""), out)
+                compile_mock.assert_called_once_with(
+                    pkg, output_path=None, backup=False, allow_duplicate_fields=True, altium_reload=enabled,
+                )
+                if json_output:
+                    payload = json.loads(out)
+                    self.assertEqual(payload["compile_backend"], backend)
+                    self.assertIs(payload["reloaded_in_altium"], enabled)
+                else:
+                    self.assertIn("[Altium live reload]", out)
+
+    def test_import_altium_reload_options_only_apply_when_compiling(self):
+        pkg = str(self.root / "Parts.LibPkg")
+        target = str(self.root / "Parts.IntLib")
+        sch = str(self.root / "Parts.SchLib")
+        command = ("import", "C14663", "--schlib", sch, "--no-3d")
+        with (
+            patch("jlc2ad.library.import_parts", return_value=ImportSummary(schlib_path=sch)),
+            patch("jlc2ad.intlib.discover_libpkg", return_value=[SimpleNamespace(libpkg_path=pkg)]) as discover,
+            patch("jlc2ad.intlib.compile_intlib") as compile_mock,
+        ):
+            status, out, err = self._run(*command, "--altium-reload")
+            self.assertEqual((status, err), (0, ""), out)
+            discover.assert_not_called()
+            compile_mock.assert_not_called()
+            for flags, enabled, json_output in (
+                ((), True, False),
+                (("--altium-reload",), True, True),
+                (("--no-altium-reload",), False, True),
+            ):
+                with self.subTest(flags=flags):
+                    backend = "altium" if enabled else "native"
+                    compile_mock.reset_mock()
+                    compile_mock.return_value = IntLibCompileResult(
+                        pkg, target, compile_backend=backend, reloaded_in_altium=enabled,
+                    )
+                    args = ("--json",) if json_output else ()
+                    status, out, err = self._run(*command, "--compile-intlib", *flags, *args)
+                    self.assertEqual((status, err), (0, ""), out)
+                    compile_mock.assert_called_once_with(
+                        pkg, backup=False, allow_duplicate_fields=True, altium_reload=enabled,
+                    )
+                    if json_output:
+                        payload, = json.loads(out)["intlib_results"]
+                        self.assertEqual(payload["compile_backend"], backend)
+                        self.assertIs(payload["reloaded_in_altium"], enabled)
+                    else:
+                        self.assertIn("[Altium live reload]", out)
 
     def test_json_import_inspect_list_and_human_outputs(self):
         file = self.root / "parts.json"
@@ -989,6 +1055,7 @@ def inspect_ui(window):
             (() => {
               let nextJob = 0;
               window.__job2Running = true;
+              window.__progressRestart = { secondPolls: 0, visibleAfterDeadline: null };
               window.pywebview.api.start_inspect = async () => {
                 nextJob += 1;
                 return { ok: true, data: { job_id: "job-" + nextJob, total: 1 } };
@@ -1003,6 +1070,7 @@ def inspect_ui(window):
                     },
                   };
                 }
+                window.__progressRestart.secondPolls += 1;
                 return {
                   ok: true,
                   data: {
@@ -1011,16 +1079,34 @@ def inspect_ui(window):
                   },
                 };
               };
-              document.getElementById("run-inspect-btn").click();
+              const inspect = document.getElementById("run-inspect-btn");
+              const progress = document.getElementById("job-progress-wrap");
+              const firstFinished = new MutationObserver(() => {
+                if (inspect.disabled || !document.getElementById("status-line").textContent.startsWith("预检完成")) {
+                  return;
+                }
+                firstFinished.disconnect();
+                inspect.click();
+                // Observe progress after job 1's hide timer would have fired.
+                setTimeout(() => {
+                  window.__progressRestart.visibleAfterDeadline = !progress.classList.contains("hidden");
+                }, 1000);
+              });
+              firstFinished.observe(inspect, { attributes: true, attributeFilter: ["disabled"] });
+              inspect.click();
             })();
         ''')
-        time.sleep(0.25)
-        # Job 1 finished (900ms hide timer armed); immediately start Job 2.
-        window.evaluate_js('document.getElementById("run-inspect-btn").click()')
-        time.sleep(1.0)
-        prog_hidden = window.evaluate_js('document.getElementById("job-progress-wrap").classList.contains("hidden")')
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            restart = window.evaluate_js('window.__progressRestart')
+            if restart["secondPolls"] > 0 and restart["visibleAfterDeadline"] is not None:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"Second inspect job did not start or the progress check did not run: {restart}")
+        assert window.evaluate_js('document.getElementById("run-inspect-btn").disabled') is True
+        assert restart["visibleAfterDeadline"] is True, "stale progress hide timer hid active job progress bar"
         window.evaluate_js('window.__job2Running = false')
-        assert prog_hidden is False, "stale progress hide timer hid active job progress bar"
 
         result["ok"] = True
     except Exception as exc:
@@ -1138,6 +1224,8 @@ if not result["ok"]:
         self.assertEqual(res["linked_footprint_count"], 1)
         self.assertEqual(res["unique_footprint_count"], 1)
         self.assertIsNone(res["backup_path"])
+        self.assertEqual(res["compile_backend"], "native")
+        self.assertFalse(res["reloaded_in_altium"])
         intlib_file = Path(res["intlib_path"])
         self.assertTrue(intlib_file.is_file())
         event_text = "\n".join(ev["message"] for ev in compiled["events"])
@@ -1176,16 +1264,26 @@ if not result["ok"]:
         missing_file = bridge.start_compile_intlib({"libpkg_path": str(pkg_dir / "NoSuch.LibPkg")})
         self.assertFalse(missing_file["ok"])
 
-        # Windows file lock error surfaces a clear Altium lock diagnostic
-        lock_exc = PermissionError(13, "The process cannot access the file")
-        lock_exc.winerror = 32
-        with patch("jlc2ad.intlib.os.replace", side_effect=lock_exc):
+        # The bridge defaults to live reload and exposes an Altium result as a log event.
+        altium_result = IntLibCompileResult(**{**res, "compile_backend": "altium", "reloaded_in_altium": True})
+        with patch("jlc2ad.gui.compile_intlib", return_value=altium_result) as compile_mock:
+            reloaded = self._await_gui_job(bridge, bridge.start_compile_intlib({"libpkg_path": str(pkg)}))
+        self.assertTrue(compile_mock.call_args.kwargs["altium_reload"])
+        self.assertEqual(reloaded["result"]["compile_backend"], "altium")
+        self.assertTrue(reloaded["result"]["reloaded_in_altium"])
+        self.assertIn("在线刷新已安装库", "\n".join(ev["message"] for ev in reloaded["events"]))
+
+        # If unchecked, the bridge forwards the opt-out and explains how to retry an AD lock.
+        lock_exc = PermissionError("Cannot replace: file is locked by another process (X2.EXE, WinError 32)")
+        with patch("jlc2ad.gui.compile_intlib", side_effect=lock_exc) as compile_mock:
             locked_job = self._await_gui_job(
                 bridge,
-                bridge.start_compile_intlib({"libpkg_path": str(pkg)}),
+                bridge.start_compile_intlib({"libpkg_path": str(pkg), "altium_reload": False}),
             )
+        self.assertFalse(compile_mock.call_args.kwargs["altium_reload"])
         self.assertEqual(locked_job["status"], "error", locked_job)
-        self.assertIn("Altium Designer", locked_job["error"])
+        self.assertIn("勾选「被 AD 占用时自动委托 AD25/26 热重编并刷新」", locked_job["error"])
+        self.assertIn("X2.EXE", locked_job["error"])
         self.assertIn("WinError 32", locked_job["error"])
 
         # allow_duplicate_fields=False is respected
@@ -1230,8 +1328,10 @@ if not result["ok"]:
         script = r"""
 import json, os, sys, time
 from pathlib import Path
+from unittest.mock import patch
 import webview
 from jlc2ad.gui import WorkbenchApi, _web_dir
+from jlc2ad.models import IntLibCompileResult
 
 SCH_PATH, PCB_PATH, ORPHAN_PATH, EXPECTED_INTLIB_STR = sys.argv[1:5]
 EXPECTED_INTLIB = Path(EXPECTED_INTLIB_STR)
@@ -1306,7 +1406,64 @@ def inspect_ui(window):
         wait_for(window, 'document.getElementById("libpkg-status-badge").textContent === "需重新编译"', 5.0)
         assert window.evaluate_js('document.getElementById("run-compile-intlib-btn").classList.contains("is-stale")') is True
 
-        # 6) Race guard on detect_libpkg, multi-package select, hints, and non-wedging compile rejection.
+        # 6) Run both checkbox states through the real JS/Python bridge with a fake compiler.
+        altium_result = IntLibCompileResult(
+            libpkg_path=str(Path(SCH_PATH).with_suffix(".LibPkg")),
+            intlib_path=str(EXPECTED_INTLIB),
+            component_count=1,
+            linked_footprint_count=1,
+            output_size_bytes=EXPECTED_INTLIB.stat().st_size,
+            compile_backend="altium",
+            reloaded_in_altium=True,
+        )
+        assert window.evaluate_js('Boolean(document.querySelector("#libpkg-card #opt-altium-reload:checked"))')
+        with patch("jlc2ad.gui.compile_intlib", return_value=altium_result) as compile_mock:
+            window.evaluate_js('document.getElementById("run-compile-intlib-btn").click()')
+            wait_for(window, 'document.getElementById("status-line").textContent.includes("AD 热重编并刷新完成")')
+        assert compile_mock.call_args.kwargs["altium_reload"] is True
+        assert "在线刷新已安装库" in window.evaluate_js('document.getElementById("log-output").textContent')
+
+        lock_error = PermissionError("Cannot replace: locked by another process (X2.EXE). " + "锁定路径和进程详情" * 100)
+        with patch("jlc2ad.gui.compile_intlib", side_effect=lock_error) as compile_mock:
+            window.evaluate_js('document.getElementById("opt-altium-reload").click()')
+            window.evaluate_js('document.getElementById("run-compile-intlib-btn").click()')
+            wait_for(window, 'document.getElementById("status-line").textContent.includes("请勾选")')
+        assert compile_mock.call_args.kwargs["altium_reload"] is False
+        assert "X2.EXE" in window.evaluate_js('document.getElementById("log-output").textContent')
+
+        # Long errors must truncate the status while keeping both tabs and action labels on one line.
+        window.evaluate_js('document.getElementById("inv-badge").classList.remove("hidden")')
+        for collapsed in (False, True):
+            if collapsed:
+                window.evaluate_js('document.getElementById("drawer-toggle-btn").click()')
+            layout = window.evaluate_js('''
+                (() => {
+                    const header = document.querySelector(".drawer-header");
+                    const headerRect = header.getBoundingClientRect();
+                    const status = document.getElementById("status-line");
+                    const buttons = [...header.querySelectorAll("button")];
+                    return {
+                        collapsed: header.closest(".drawer").classList.contains("collapsed"),
+                        truncated: status.textContent.length >= 300 && status.clientWidth > 0 &&
+                            status.scrollWidth > status.clientWidth && getComputedStyle(status).textOverflow === "ellipsis",
+                        buttons: buttons.map((button) => {
+                            const rect = button.getBoundingClientRect();
+                            return {
+                                label: button.textContent.trim(),
+                                singleLine: getComputedStyle(button).whiteSpace === "nowrap" &&
+                                    rect.height > 0 && rect.height <= 32 && button.scrollWidth <= button.clientWidth,
+                                visible: rect.left >= headerRect.left && rect.right <= headerRect.right,
+                            };
+                        }),
+                    };
+                })();
+            ''')
+            assert layout["collapsed"] is collapsed and layout["truncated"], layout
+            assert len(layout["buttons"]) == 4 and all(
+                button["singleLine"] and button["visible"] for button in layout["buttons"]
+            ), layout
+
+        # 7) Race guard on detect_libpkg, multi-package select, hints, and non-wedging compile rejection.
         window.evaluate_js(r'''
             (() => {
               window.__slowDetectResolve = null;

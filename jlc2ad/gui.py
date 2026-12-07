@@ -723,7 +723,7 @@ class WorkbenchApi:
             return {"ok": False, "error": str(exc) or type(exc).__name__, "packages": []}
 
     def start_compile_intlib(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Compile an Altium .LibPkg into a native .IntLib in a background job."""
+        """Compile an Altium .LibPkg with optional live reload in a background job."""
         try:
             opts = options if isinstance(options, dict) else {}
             raw_libpkg = str(opts.get("libpkg_path") or "").strip().strip('"').strip("'")
@@ -737,6 +737,7 @@ class WorkbenchApi:
             output_path = raw_output or None
             backup = bool(opts.get("backup", False))
             allow_duplicate_fields = bool(opts.get("allow_duplicate_fields", True))
+            altium_reload = bool(opts.get("altium_reload", True))
         except Exception as exc:
             return {"ok": False, "error": str(exc) or type(exc).__name__}
 
@@ -766,6 +767,7 @@ class WorkbenchApi:
                     output_path=output_path,
                     backup=backup,
                     allow_duplicate_fields=allow_duplicate_fields,
+                    altium_reload=altium_reload,
                 )
                 payload = asdict(res)
                 done_events: list[dict[str, str]] = [
@@ -778,6 +780,16 @@ class WorkbenchApi:
                         ),
                     }
                 ]
+                if res.compile_backend == "altium":
+                    done_events.append(
+                        {
+                            "level": "ok",
+                            "message": (
+                                "检测到目标 .IntLib 正被 Altium Designer 占用，"
+                                "已通过运行中的 AD 原地重编并在线刷新已安装库（无需重启 AD）"
+                            ),
+                        }
+                    )
                 if res.backup_path:
                     done_events.append(
                         {"level": "info", "message": f"已备份原有集成库：{res.backup_path}"}
@@ -814,10 +826,13 @@ class WorkbenchApi:
                     or "locked by another process" in raw_msg.casefold()
                 )
                 if is_lock:
-                    err_msg = (
-                        "目标 .IntLib 文件正被占用（可能已在 Altium Designer 中打开或安装），"
-                        f"请先在 Altium Designer 中关闭或卸载该集成库后重试。详情：{raw_msg}"
-                    )
+                    err_msg = "目标 .IntLib 文件无法覆盖。"
+                    if not altium_reload:
+                        err_msg += (
+                            "若文件由 Altium Designer 占用，请勾选"
+                            "「被 AD 占用时自动委托 AD25/26 热重编并刷新」后重试。"
+                        )
+                    err_msg += raw_msg
                 else:
                     err_msg = raw_msg
                 with self._lock:
@@ -940,6 +955,11 @@ def _run_self_test() -> int:
                     checked = window.evaluate_js('Boolean(document.querySelector("#opt-allow-dup-fields:checked"))')
                     if not checked:
                         raise RuntimeError("SchLib duplicate-field compatibility checkbox is missing or unchecked")
+                    reload_checked = window.evaluate_js(
+                        'Boolean(document.querySelector("#libpkg-card #opt-altium-reload:checked"))'
+                    )
+                    if not reload_checked:
+                        raise RuntimeError("Altium live-reload checkbox is missing or unchecked")
                     card_hidden = window.evaluate_js(
                         'Boolean(document.querySelector("#libpkg-card.hidden"))'
                     )

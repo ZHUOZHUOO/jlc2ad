@@ -85,6 +85,10 @@ def _parser() -> argparse.ArgumentParser:
     importer.add_argument("--backup", action="store_true", help="Back up existing libraries before replacing them")
     importer.add_argument("--compile-intlib", action="store_true",
                           help="Recompile parent .LibPkg into .IntLib after importing")
+    for command in (compiler, importer):
+        command.add_argument("--altium-reload", action=argparse.BooleanOptionalAction, default=True,
+                             help="Let running Altium Designer 25/26 rebuild a locked default .IntLib"
+                                  " and refresh installed libraries (default: enabled)")
     for command in (importer, inspector, inventory, searcher, compiler):
         command.add_argument("--json", action="store_true", help="Print structured JSON")
     return parser
@@ -127,7 +131,8 @@ def _format_size(num_bytes: int) -> str:
 
 
 def _print_compile_result(result) -> None:
-    print(f"Compiled {Path(result.libpkg_path).name} -> {result.intlib_path}")
+    backend = " [Altium live reload]" if result.compile_backend == "altium" else ""
+    print(f"Compiled {Path(result.libpkg_path).name} -> {result.intlib_path}{backend}")
     print(
         f"  {result.component_count} components, {result.linked_footprint_count} linked footprints"
         f" ({result.unique_footprint_count} unique), {_format_size(result.output_size_bytes)}"
@@ -160,6 +165,7 @@ def _run_compile(args):
         output_path=args.output,
         backup=args.backup,
         allow_duplicate_fields=args.allow_dup_fields,
+        altium_reload=args.altium_reload,
     )
     if args.json:
         print(json.dumps(asdict(result), ensure_ascii=False, indent=2))
@@ -209,6 +215,7 @@ def _run_import(args, parts, profile):
                             pkg.libpkg_path,
                             backup=args.backup,
                             allow_duplicate_fields=args.allow_dup_fields,
+                            altium_reload=args.altium_reload,
                         )
                     )
                 except Exception as exc:

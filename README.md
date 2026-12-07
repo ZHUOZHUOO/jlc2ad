@@ -48,11 +48,12 @@
    - 点击 **「开始导入 / 导出」**，底部可折叠抽屉会实时显示执行日志，并可随时切到「目标库清单」核对库中已有的符号、封装与 3D 数量。
 5. **一键编译上层集成库（`.LibPkg` → `.IntLib`）**：
    - 在 **「导入指定库」** 模式下，若所选 `.SchLib` / `.PcbLib` 位于某个 Altium 集成库工程（`.LibPkg`）之下，右侧会自动识别并显示 **「上层集成库 (.LibPkg)」** 卡片，实时展示编译状态（`未编译` / `需重新编译` / `已是最新`）与目标 `.IntLib` 文件名（若存在多个匹配的 `.LibPkg` 可下拉切换）。
-   - 入库完成后状态会自动更新为 `需重新编译`，直接点击 **「重新编译集成库 (.IntLib)」** 即可脱离 Altium 原生编译并回读校验，自动遵循「生成 `.bak` 备份」与「兼容重复字段」选项；若 Altium Designer 正占用目标 `.IntLib`，日志会给出明确的文件锁提示。
+   - 入库完成后状态会自动更新为 `需重新编译`。点击 **「重新编译集成库 (.IntLib)」** 即可原生编译并回读校验，遵循「生成 `.bak` 备份」与「兼容重复字段」选项。
+   - 卡片默认勾选 **「被 AD 占用时自动委托 AD25/26 热重编并刷新」**。当 `.LibPkg` 的默认 `.IntLib` 仅被运行中的 Altium Designer 占用时，工作台可委托 AD 原地重编并刷新 Components 面板，无需重启。
 
 ### 第三步：在 Altium Designer 中使用
 - 若是新建的库文件，在 Altium Designer 中直接打开或添加到工程（`Project -> Add Existing to Project`）即可放置器件。
-- 若是向已有工程库追加器件，在 Altium 中关闭重开该库文件（或重新加载库面板）即可看到新入库的符号、封装与嵌入 3D Body；若通过 `.IntLib` 使用，编译后在 Altium 库面板中重新加载更新后的 `.IntLib` 即可（覆盖编译前需确保 `.IntLib` 未被 Altium 锁定）。
+- 若是向已有工程库追加器件，在 Altium 中关闭重开该库文件（或重新加载库面板）即可看到新入库的符号、封装与嵌入 3D Body。通过 `.IntLib` 使用时，热重编会自动刷新库面板，原生编译后也可在 Altium 库面板手动重新加载。
 - 仍建议在生产打板前于 Altium 中快速复核关键器件的引脚电气类型、焊盘尺寸与 3D 装配方向。
 
 ---
@@ -91,6 +92,8 @@ jlc2ad import C14663 --step-dir .\models --require-3d
 jlc2ad list --schlib .\Parts.SchLib --pcblib .\Parts.PcbLib --json
 ```
 
+`compile` 和 `import --compile-intlib` 默认启用 `--altium-reload`。当运行中的 AD25/26 独占默认 `.IntLib` 且 `.LibPkg` 引用可直接解析时，工具可委托 AD 热重编并刷新已安装库。使用 `--no-altium-reload` 可关闭委托。成功使用热重编时，文本输出会显示 `[Altium live reload]`，JSON 会报告 `compile_backend` 和 `reloaded_in_altium`。
+
 <details>
 <summary>查看详细参数说明与核心转换规则</summary>
 
@@ -105,7 +108,7 @@ jlc2ad list --schlib .\Parts.SchLib --pcblib .\Parts.PcbLib --json
   - **历史 `.PcbLib` OLE 原始流级无损合并**：向已有 `.PcbLib` 追加或覆盖封装时，直接逐字节原样透传所有未改动历史封装的 OLE 子流、历史 3D 模型记录（含 Altium 中文文件名 `UNICODE=EXISTS` / GBK 记录）、GBK 中文封装名以及库级附加流（`EmbeddedFonts`、`PadViaLibrary`、`Textures`、`LayerKindMapping`、`FileVersionInfo` 等），绝不重序列化未改动老封装，并对所有保留流做逐字节 SHA-256 回读校验。
   - **已有 `.SchLib` 重复字段兼容（默认开启）**：`import`、`list` 与 `compile` 均支持 `--allow-dup-fields` / `--no-allow-dup-fields`（桌面端右侧默认勾选），遇到老库记录中的重复字段（如 `LOCATION.Y_FRAC`）或非标准大小写变体时，在临时副本上按 Altium 原生规则（保留最后值）安全去重并输出日志告警，关闭后回到严格报错模式。
   - **原生 `.LibPkg` → `.IntLib` 编译**：支持通过 `jlc2ad compile`（`--libpkg` 或 `--schlib`/`--pcblib` 自动向上发现，支持 `--output`、`--backup`、`--json`）、`jlc2ad import --compile-intlib` 以及桌面工作台一键按钮直接生成原生 OLE v3 `.IntLib`（零 CLSID、`%UTF8%` 中文封装名支持、完整 `LibCrossRef.Txt` 与 `Parameters   .bin` 索引、逐流 SHA-256 与大文件 FAT 链回读校验、原子替换与 Windows 文件占用检测）。
-  - 所有库修改均在系统临时目录完成二进制回读校验后原子替换，默认不留 `.bak`（传 `--backup` 按需生成），且绝不残留缓存或中间文件。
+  - 原生库写入在系统临时目录完成二进制回读校验后原子替换。原生写入与 AD 热重编均可通过 `--backup` 保留 `.bak`，并会清理临时文件。
 - **内置零配置样式**：符号 `Design Item ID` / `Lib Reference` 使用厂家型号，可见 `Comment`/`Value` 自动去除 `_C编号` 后缀；默认应用 `Times New Roman`、引脚 `10 pt`、仅将蓝字 `#0000FF` / `#000080` 替换为 `#880000`（可用 `--no-restyle` 关闭，或通过 `--style-config <json>` 自定义）。
 
 </details>
@@ -136,7 +139,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m jlc2ad.gui --self-test
 ```
 
-测试套件包含 143 项离线回归与集成用例，基于 12 颗真实器件快照并通过 OpenCASCADE 在系统临时目录生成测试 STEP，完整覆盖搜索、预览、精确无损与非铜层曲面逼近、双节点竞速、封装叠加、历史 `.PcbLib` OLE 无损合并、已有 `.SchLib` 重复字段兼容开关、原生 `.LibPkg` 发现与 `.IntLib` 编译、合并事务、CLI 与 WebView2 自检。
+测试套件包含 154 项离线回归与集成用例，基于 12 颗真实器件快照并通过 OpenCASCADE 在系统临时目录生成测试 STEP，完整覆盖搜索、预览、精确无损与非铜层曲面逼近、双节点竞速、封装叠加、历史 `.PcbLib` OLE 无损合并、已有 `.SchLib` 重复字段兼容开关、原生 `.LibPkg` 发现与 `.IntLib` 编译、AD 热重编的模拟调用、合并事务、CLI 与 WebView2 抽屉布局。
 
 ### 自行构建 Windows 便携 EXE
 
