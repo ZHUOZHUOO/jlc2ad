@@ -277,7 +277,7 @@ class CommandLine(unittest.TestCase):
         self.assertEqual((status, err), (0, ""))
         for command in ("search", "import", "inspect", "list"):
             self.assertIn(command, out)
-        self.assertEqual(self._run("--version"), (0, "jlc2ad 1.2.1\n", ""))
+        self.assertEqual(self._run("--version"), (0, "jlc2ad 1.3.0\n", ""))
 
     def test_search_command_human_json_and_errors(self):
         from jlc2ad.models import SearchItem, SearchResult
