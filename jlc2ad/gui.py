@@ -15,6 +15,7 @@ from typing import Any
 
 from . import __version__, fetch
 from .fetch import normalize_part_id, parse_part_list, parse_part_text
+from .intlib import compile_intlib, discover_libpkg
 from .library import import_parts, inspect_parts, list_library
 from .models import FetchedModel, FetchedPart
 from .preview import (
@@ -43,6 +44,14 @@ def _first_path(result: Any) -> str | None:
     if isinstance(result, (list, tuple)) and result:
         return str(result[0]) if result[0] else None
     return None
+
+
+def _format_file_size(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.2f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes} B"
 
 
 class WorkbenchApi:
@@ -681,6 +690,148 @@ class WorkbenchApi:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def detect_libpkg(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Discover parent .LibPkg files referencing the active .SchLib/.PcbLib targets."""
+        try:
+            opts = options if isinstance(options, dict) else {}
+            mode = str(opts.get("mode") or "library").strip().casefold()
+            if mode in ("export", "directory"):
+                return {"ok": True, "packages": []}
+
+            raw_targets: list[str] = []
+            for key in ("schlib", "schlib_path", "pcblib", "pcblib_path"):
+                value = str(opts.get(key) or "").strip()
+                if value:
+                    raw_targets.append(value)
+
+            extra_targets = opts.get("target_paths")
+            if isinstance(extra_targets, (list, tuple)):
+                for item in extra_targets:
+                    value = str(item or "").strip()
+                    if value:
+                        raw_targets.append(value)
+            elif isinstance(extra_targets, str) and extra_targets.strip():
+                raw_targets.append(extra_targets.strip())
+
+            targets = list(dict.fromkeys(raw_targets))
+            if not targets:
+                return {"ok": True, "packages": []}
+
+            pkgs = discover_libpkg(targets)
+            return {"ok": True, "packages": [asdict(pkg) for pkg in pkgs]}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc) or type(exc).__name__, "packages": []}
+
+    def start_compile_intlib(self, options: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Compile an Altium .LibPkg into a native .IntLib in a background job."""
+        try:
+            opts = options if isinstance(options, dict) else {}
+            raw_libpkg = str(opts.get("libpkg_path") or "").strip().strip('"').strip("'")
+            if not raw_libpkg:
+                raise ValueError("未指定 .LibPkg 文件路径。")
+            libpkg_file = Path(raw_libpkg).expanduser()
+            if not libpkg_file.is_file():
+                raise FileNotFoundError(f"找不到 .LibPkg 文件：{libpkg_file}")
+
+            raw_output = str(opts.get("output_path") or "").strip().strip('"').strip("'")
+            output_path = raw_output or None
+            backup = bool(opts.get("backup", False))
+            allow_duplicate_fields = bool(opts.get("allow_duplicate_fields", True))
+        except Exception as exc:
+            return {"ok": False, "error": str(exc) or type(exc).__name__}
+
+        job_id = uuid.uuid4().hex
+        job: dict[str, Any] = {
+            "id": job_id,
+            "kind": "compile_intlib",
+            "status": "running",
+            "total": 1,
+            "completed": 0,
+            "events": [
+                {
+                    "level": "info",
+                    "message": f"开始编译集成库：{libpkg_file.name} ({libpkg_file})",
+                }
+            ],
+            "result": None,
+            "error": None,
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+
+        def worker() -> None:
+            try:
+                res = compile_intlib(
+                    libpkg_file,
+                    output_path=output_path,
+                    backup=backup,
+                    allow_duplicate_fields=allow_duplicate_fields,
+                )
+                payload = asdict(res)
+                done_events: list[dict[str, str]] = [
+                    {
+                        "level": "ok",
+                        "message": (
+                            f"编译完成：{res.intlib_path}（{_format_file_size(res.output_size_bytes)}，"
+                            f"{res.component_count} 颗器件，{res.linked_footprint_count} 个已链接封装 / "
+                            f"{res.unique_footprint_count} 个唯一封装，耗时 {res.elapsed_seconds:.2f}s）"
+                        ),
+                    }
+                ]
+                if res.backup_path:
+                    done_events.append(
+                        {"level": "info", "message": f"已备份原有集成库：{res.backup_path}"}
+                    )
+                if res.missing_footprints:
+                    preview = ", ".join(res.missing_footprints[:5])
+                    more = (
+                        f" 等共 {len(res.missing_footprints)} 个"
+                        if len(res.missing_footprints) > 5
+                        else ""
+                    )
+                    done_events.append(
+                        {
+                            "level": "warn",
+                            "message": f"未在工程封装库中找到的封装关联（{len(res.missing_footprints)}）：{preview}{more}",
+                        }
+                    )
+                for warning in res.warnings:
+                    if res.missing_footprints and "not found in package .PcbLib" in warning:
+                        continue
+                    done_events.append({"level": "warn", "message": f"提示：{warning}"})
+
+                with self._lock:
+                    job["events"].extend(done_events)
+                    job["completed"] = 1
+                    job["result"] = payload
+                    job["status"] = "done"
+            except Exception as exc:
+                raw_msg = str(exc) or type(exc).__name__
+                winerr = getattr(exc, "winerror", None)
+                is_lock = (
+                    isinstance(exc, PermissionError)
+                    or winerr in (5, 32, 33)
+                    or "locked by another process" in raw_msg.casefold()
+                )
+                if is_lock:
+                    err_msg = (
+                        "目标 .IntLib 文件正被占用（可能已在 Altium Designer 中打开或安装），"
+                        f"请先在 Altium Designer 中关闭或卸载该集成库后重试。详情：{raw_msg}"
+                    )
+                else:
+                    err_msg = raw_msg
+                with self._lock:
+                    job["events"].append({"level": "err", "message": f"编译失败：{err_msg}"})
+                    job["error"] = err_msg
+                    job["status"] = "error"
+
+        threading.Thread(
+            target=worker,
+            name=f"jlc2ad-compile-{job_id[:6]}",
+            daemon=True,
+        ).start()
+        return {"ok": True, "data": {"job_id": job_id, "total": 1}}
+
     def pick_file(self, kind: str, current: str = "", create_new: bool = False) -> dict[str, Any]:
         if self._window is None:
             return {"ok": False, "error": "窗口未就绪"}
@@ -769,6 +920,10 @@ def _run_self_test() -> int:
     if not parsed.get("ok") or parsed.get("data") != ["C14663", "C6186", "C55223571"]:
         print(f"Bridge parse_parts failed: {parsed}", file=sys.stderr)
         return 1
+    detected = api.detect_libpkg({})
+    if not detected.get("ok") or detected.get("packages") != []:
+        print(f"Bridge detect_libpkg failed: {detected}", file=sys.stderr)
+        return 1
 
     import webview
 
@@ -785,6 +940,11 @@ def _run_self_test() -> int:
                     checked = window.evaluate_js('Boolean(document.querySelector("#opt-allow-dup-fields:checked"))')
                     if not checked:
                         raise RuntimeError("SchLib duplicate-field compatibility checkbox is missing or unchecked")
+                    card_hidden = window.evaluate_js(
+                        'Boolean(document.querySelector("#libpkg-card.hidden"))'
+                    )
+                    if not card_hidden:
+                        raise RuntimeError("LibPkg compile card is missing or unexpectedly visible")
                     outcome["ready"] = True
                     break
                 time.sleep(0.05)

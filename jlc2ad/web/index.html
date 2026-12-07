@@ -229,6 +229,22 @@
               </div>
             </div>
 
+            <div id="libpkg-card" class="libpkg-card hidden" aria-live="polite">
+              <div class="libpkg-header">
+                <span class="libpkg-title">上层集成库 (.LibPkg)</span>
+                <span id="libpkg-status-badge" class="libpkg-badge">未编译</span>
+              </div>
+              <div class="libpkg-pkg-row">
+                <span id="libpkg-name" class="libpkg-name" title=""></span>
+                <select id="libpkg-select" class="libpkg-select hidden" aria-label="选择上层集成库"></select>
+              </div>
+              <div id="libpkg-output" class="libpkg-output mono muted" title=""></div>
+              <div id="libpkg-hint" class="libpkg-hint hidden"></div>
+              <button id="run-compile-intlib-btn" type="button" class="btn btn-secondary btn-sm btn-block libpkg-compile-btn">
+                编译集成库 (.IntLib)
+              </button>
+            </div>
+
             <div id="target-directory-fields" class="field-group hidden">
               <label class="field-label" for="path-outdir">库输出目录 (--out-dir)</label>
               <div class="input-row">
