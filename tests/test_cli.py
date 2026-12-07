@@ -1056,3 +1056,365 @@ if not result["ok"]:
             timeout=30,
         )
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+
+    @staticmethod
+    def _write_libpkg(path: Path, documents: list[str], *, output_path: str = "") -> Path:
+        lines = [
+            "[Design]",
+            "Version=1.0",
+            "HierarchyMode=0",
+            f"OutputPath={output_path}",
+            "",
+        ]
+        for idx, doc in enumerate(documents, start=1):
+            lines.extend([f"[Document{idx}]", f"DocumentPath={doc}", ""])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\r\n".join(lines), encoding="utf-8")
+        return path
+
+    def test_gui_bridge_detect_and_compile_intlib(self):
+        import os
+        from jlc2ad.gui import WorkbenchApi
+
+        bridge = WorkbenchApi()
+        self.addCleanup(bridge.close)
+
+        # 1) Empty / non-library modes / orphan library return empty packages cleanly.
+        self.assertEqual(bridge.detect_libpkg({}), {"ok": True, "packages": []})
+        self.assertEqual(
+            bridge.detect_libpkg({"mode": "export", "schlib": "a.SchLib"}),
+            {"ok": True, "packages": []},
+        )
+        self.assertEqual(
+            bridge.detect_libpkg({"mode": "directory", "schlib": "a.SchLib"}),
+            {"ok": True, "packages": []},
+        )
+
+        pkg_dir = self.root / "BridgePkg"
+        pkg_dir.mkdir()
+        sch = pkg_dir / "BridgePkg.SchLib"
+        pcb = pkg_dir / "BridgePkg.PcbLib"
+        with patch("jlc2ad.fetch.fetch_part", self._fetch):
+            imp = self._await_gui_job(
+                bridge,
+                bridge.start_import({
+                    "part_ids": ["C14663"],
+                    "mode": "library",
+                    "schlib_path": str(sch),
+                    "pcblib_path": str(pcb),
+                    "embed_3d": False,
+                }),
+            )
+        self.assertEqual(imp["status"], "done", imp)
+
+        # Before creating .LibPkg -> empty
+        self.assertEqual(
+            bridge.detect_libpkg({"schlib": str(sch), "pcblib": str(pcb)}),
+            {"ok": True, "packages": []},
+        )
+
+        # Create .LibPkg -> detected as unbuilt/stale
+        pkg = self._write_libpkg(pkg_dir / "BridgePkg.LibPkg", ["BridgePkg.SchLib", "BridgePkg.PcbLib"])
+        detected = bridge.detect_libpkg({"schlib": str(sch), "pcblib": str(pcb)})
+        self.assertTrue(detected["ok"], detected)
+        self.assertEqual(len(detected["packages"]), 1)
+        pkg_info = detected["packages"][0]
+        self.assertEqual(Path(pkg_info["libpkg_path"]), pkg.resolve())
+        self.assertFalse(pkg_info["output_exists"])
+        self.assertTrue(pkg_info["is_stale"])
+
+        # Compile via bridge job -> done, result attached, events logged
+        started = bridge.start_compile_intlib({
+            "libpkg_path": str(pkg),
+            "backup": False,
+            "allow_duplicate_fields": True,
+        })
+        compiled = self._await_gui_job(bridge, started)
+        self.assertEqual(compiled["kind"], "compile_intlib")
+        self.assertEqual(compiled["status"], "done", compiled)
+        self.assertEqual(compiled["completed"], 1)
+        res = compiled["result"]
+        self.assertEqual(res["component_count"], 1)
+        self.assertEqual(res["linked_footprint_count"], 1)
+        self.assertEqual(res["unique_footprint_count"], 1)
+        self.assertIsNone(res["backup_path"])
+        intlib_file = Path(res["intlib_path"])
+        self.assertTrue(intlib_file.is_file())
+        event_text = "\n".join(ev["message"] for ev in compiled["events"])
+        self.assertIn("开始编译集成库", event_text)
+        self.assertIn("编译完成", event_text)
+
+        # Re-detect -> output_exists=True and is_stale=False
+        fresh = bridge.detect_libpkg({"target_paths": [str(sch)]})
+        self.assertTrue(fresh["ok"], fresh)
+        self.assertTrue(fresh["packages"][0]["output_exists"])
+        self.assertFalse(fresh["packages"][0]["is_stale"])
+
+        # Make existing .IntLib older than source -> becomes stale, then recompile with backup=True
+        past_ns = min(p.stat().st_mtime_ns for p in (pkg, sch, pcb)) - 2_000_000_000
+        os.utime(intlib_file, ns=(past_ns, past_ns))
+        stale = bridge.detect_libpkg({"schlib_path": str(sch), "pcblib_path": str(pcb)})
+        self.assertTrue(stale["packages"][0]["output_exists"])
+        self.assertTrue(stale["packages"][0]["is_stale"])
+
+        recompiled = self._await_gui_job(
+            bridge,
+            bridge.start_compile_intlib({"libpkg_path": str(pkg), "backup": True}),
+        )
+        self.assertEqual(recompiled["status"], "done", recompiled)
+        bak_path = recompiled["result"]["backup_path"]
+        self.assertIsNotNone(bak_path)
+        self.assertTrue(Path(bak_path).is_file())
+        self.assertIn("已备份", "\n".join(ev["message"] for ev in recompiled["events"]))
+
+        after_backup = bridge.detect_libpkg({"schlib": str(sch)})
+        self.assertFalse(after_backup["packages"][0]["is_stale"])
+
+        # Validation errors for missing/nonexistent libpkg_path
+        missing_arg = bridge.start_compile_intlib({})
+        self.assertFalse(missing_arg["ok"])
+        missing_file = bridge.start_compile_intlib({"libpkg_path": str(pkg_dir / "NoSuch.LibPkg")})
+        self.assertFalse(missing_file["ok"])
+
+        # Windows file lock error surfaces a clear Altium lock diagnostic
+        lock_exc = PermissionError(13, "The process cannot access the file")
+        lock_exc.winerror = 32
+        with patch("jlc2ad.intlib.os.replace", side_effect=lock_exc):
+            locked_job = self._await_gui_job(
+                bridge,
+                bridge.start_compile_intlib({"libpkg_path": str(pkg)}),
+            )
+        self.assertEqual(locked_job["status"], "error", locked_job)
+        self.assertIn("Altium Designer", locked_job["error"])
+        self.assertIn("WinError 32", locked_job["error"])
+
+        # allow_duplicate_fields=False is respected
+        dup_dir = self.root / "DupBridgePkg"
+        dup_dir.mkdir()
+        dup_sch = dup_dir / "Legacy.SchLib"
+        self._write_duplicate_header_library(dup_sch)
+        dup_pkg = self._write_libpkg(dup_dir / "DupBridgePkg.LibPkg", ["Legacy.SchLib"])
+        strict_job = self._await_gui_job(
+            bridge,
+            bridge.start_compile_intlib({"libpkg_path": str(dup_pkg), "allow_duplicate_fields": False}),
+        )
+        self.assertEqual(strict_job["status"], "error", strict_job)
+        self.assertIn("FileHeader", strict_job["error"])
+
+        # discover_libpkg exception returns ok=False, packages=[] cleanly
+        with patch("jlc2ad.gui.discover_libpkg", side_effect=RuntimeError("scan failed")):
+            failed_detect = bridge.detect_libpkg({"schlib": str(sch)})
+        self.assertEqual(failed_detect, {"ok": False, "error": "scan failed", "packages": []})
+
+    def test_gui_webview_libpkg_detect_and_compile_flow(self):
+        from jlc2ad.library import import_parts
+
+        pkg_dir = self.root / "UiPkg"
+        pkg_dir.mkdir()
+        sch = pkg_dir / "UiPkg.SchLib"
+        pcb = pkg_dir / "UiPkg.PcbLib"
+        orphan_sch = self.root / "Orphan.SchLib"
+
+        summary = import_parts(
+            ["C14663"],
+            schlib_path=sch,
+            pcblib_path=pcb,
+            embed_3d=False,
+            fetcher=self._fetch,
+        )
+        self.assertEqual(summary.failed_count, 0, summary)
+        orphan_sch.write_bytes(sch.read_bytes())
+        self._write_libpkg(pkg_dir / "UiPkg.LibPkg", ["UiPkg.SchLib", "UiPkg.PcbLib"])
+        expected_intlib = pkg_dir / "Project Outputs for UiPkg" / "UiPkg.IntLib"
+
+        script = r"""
+import json, os, sys, time
+from pathlib import Path
+import webview
+from jlc2ad.gui import WorkbenchApi, _web_dir
+
+SCH_PATH, PCB_PATH, ORPHAN_PATH, EXPECTED_INTLIB_STR = sys.argv[1:5]
+EXPECTED_INTLIB = Path(EXPECTED_INTLIB_STR)
+
+api = WorkbenchApi()
+result = {"ok": False, "error": None}
+
+def wait_for(window, expr, timeout=6.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        val = window.evaluate_js(expr)
+        if val:
+            return val
+        time.sleep(0.05)
+    raise AssertionError(f"Condition timed out: {expr}")
+
+def inspect_ui(window):
+    try:
+        wait_for(window, "Boolean(window.__jlc2adReady)", 8.0)
+
+        # 1) Card is hidden initially and stays hidden for orphan library with no .LibPkg.
+        assert window.evaluate_js('document.getElementById("libpkg-card").classList.contains("hidden")') is True
+        window.evaluate_js(f'''
+            (() => {{
+              const inp = document.getElementById("path-schlib");
+              inp.value = {json.dumps(ORPHAN_PATH)};
+              inp.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            }})();
+        ''')
+        time.sleep(0.2)
+        assert window.evaluate_js('document.getElementById("libpkg-card").classList.contains("hidden")') is True
+
+        # 2) Setting SchLib/PcbLib under a .LibPkg auto-reveals card in unbuilt/stale state.
+        window.evaluate_js(f'''
+            (() => {{
+              document.getElementById("path-schlib").value = {json.dumps(SCH_PATH)};
+              const pcb = document.getElementById("path-pcblib");
+              pcb.value = {json.dumps(PCB_PATH)};
+              pcb.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            }})();
+        ''')
+        wait_for(window, '!document.getElementById("libpkg-card").classList.contains("hidden")')
+        assert window.evaluate_js('document.getElementById("libpkg-name").textContent') == "UiPkg.LibPkg"
+        assert window.evaluate_js('document.getElementById("libpkg-status-badge").textContent') == "未编译"
+        assert window.evaluate_js('document.getElementById("run-compile-intlib-btn").textContent.trim()') == "编译集成库 (.IntLib)"
+        assert window.evaluate_js('document.getElementById("run-compile-intlib-btn").classList.contains("is-stale")') is True
+
+        # 3) Switching away from library mode hides card; switching back re-detects and shows it.
+        window.evaluate_js('''document.querySelector('button[data-target-mode="directory"]').click()''')
+        time.sleep(0.1)
+        assert window.evaluate_js('document.getElementById("libpkg-card").classList.contains("hidden")') is True
+        window.evaluate_js('''document.querySelector('button[data-target-mode="library"]').click()''')
+        wait_for(window, '!document.getElementById("libpkg-card").classList.contains("hidden")')
+
+        # 4) Click compile button -> runs job end-to-end, opens drawer, updates badge to 已是最新.
+        window.evaluate_js('document.getElementById("run-compile-intlib-btn").click()')
+        wait_for(window, 'document.getElementById("libpkg-status-badge").textContent === "已是最新"', 8.0)
+        assert EXPECTED_INTLIB.is_file(), f"Missing compiled IntLib: {EXPECTED_INTLIB}"
+        assert window.evaluate_js('document.getElementById("bottom-drawer").classList.contains("collapsed")') is False
+        assert window.evaluate_js('document.getElementById("run-compile-intlib-btn").disabled') is False
+        assert window.evaluate_js('document.getElementById("run-compile-intlib-btn").textContent.trim()') == "重新编译集成库 (.IntLib)"
+        assert window.evaluate_js('document.getElementById("run-compile-intlib-btn").classList.contains("is-stale")') is False
+        logs = window.evaluate_js('document.getElementById("log-output").textContent')
+        assert "编译完成" in logs and "UiPkg.IntLib" in logs, repr(logs)
+
+        # 5) Touching source .SchLib and firing debounced input transitions badge to 需重新编译.
+        future_ns = EXPECTED_INTLIB.stat().st_mtime_ns + 2_000_000_000
+        os.utime(SCH_PATH, ns=(future_ns, future_ns))
+        window.evaluate_js('''
+            document.getElementById("path-schlib").dispatchEvent(new Event("input", { bubbles: true }));
+        ''')
+        wait_for(window, 'document.getElementById("libpkg-status-badge").textContent === "需重新编译"', 5.0)
+        assert window.evaluate_js('document.getElementById("run-compile-intlib-btn").classList.contains("is-stale")') is True
+
+        # 6) Race guard on detect_libpkg, multi-package select, hints, and non-wedging compile rejection.
+        window.evaluate_js(r'''
+            (() => {
+              window.__slowDetectResolve = null;
+              window.pywebview.api.detect_libpkg = async (opts) => {
+                if (opts.schlib === "SLOW_PATH") {
+                  return await new Promise((resolve) => { window.__slowDetectResolve = resolve; });
+                }
+                return {
+                  ok: true,
+                  packages: [
+                    {
+                      libpkg_path: "C:\\demo\\PkgOne.LibPkg",
+                      name: "PkgOne",
+                      output_intlib_path: "C:\\demo\\Out\\PkgOne.IntLib",
+                      output_exists: true,
+                      is_stale: true,
+                      missing_documents: [{ raw_path: "Missing.PcbLib", resolved_path: "C:\\demo\\Missing.PcbLib", kind: "pcblib", exists: false, relocated: false }],
+                      relocated_documents: [],
+                    },
+                    {
+                      libpkg_path: "C:\\demo\\PkgTwo.LibPkg",
+                      name: "PkgTwo",
+                      output_intlib_path: "C:\\demo\\Out\\PkgTwo.IntLib",
+                      output_exists: true,
+                      is_stale: false,
+                      missing_documents: [],
+                      relocated_documents: [],
+                    },
+                  ],
+                };
+              };
+              window.pywebview.api.start_compile_intlib = async () => {
+                throw new Error("模拟编译桥接异常");
+              };
+              const inp = document.getElementById("path-schlib");
+              inp.value = "SLOW_PATH";
+              inp.dispatchEvent(new Event("change", { bubbles: true }));
+              inp.value = "FAST_PATH";
+              inp.dispatchEvent(new Event("change", { bubbles: true }));
+            })();
+        ''')
+        wait_for(window, '!document.getElementById("libpkg-select").classList.contains("hidden")')
+        window.evaluate_js(r'''
+            window.__slowDetectResolve({
+              ok: true,
+              packages: [{
+                libpkg_path: "C:\\stale\\Stale.LibPkg",
+                name: "Stale",
+                output_intlib_path: "C:\\stale\\Stale.IntLib",
+                output_exists: false,
+                is_stale: true,
+                missing_documents: [],
+                relocated_documents: [],
+              }],
+            });
+        ''')
+        time.sleep(0.15)
+        assert window.evaluate_js('document.getElementById("libpkg-select").value') == "C:\\demo\\PkgOne.LibPkg"
+        assert "缺失 1 个引用文档" in window.evaluate_js('document.getElementById("libpkg-hint").textContent')
+
+        # Switching select updates badge cleanly
+        window.evaluate_js(r'''
+            (() => {
+              const sel = document.getElementById("libpkg-select");
+              sel.value = "C:\\demo\\PkgTwo.LibPkg";
+              sel.dispatchEvent(new Event("change", { bubbles: true }));
+            })();
+        ''')
+        assert window.evaluate_js('document.getElementById("libpkg-status-badge").textContent') == "已是最新"
+
+        # Rejected compile promise resets busy state cleanly
+        window.evaluate_js('document.getElementById("run-compile-intlib-btn").click()')
+        time.sleep(0.15)
+        assert window.evaluate_js('document.getElementById("run-compile-intlib-btn").disabled') is False
+        assert window.evaluate_js('document.getElementById("run-import-btn").disabled') is False
+        assert "模拟编译桥接异常" in window.evaluate_js('document.getElementById("log-output").textContent')
+
+        result["ok"] = True
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        window.destroy()
+
+window = webview.create_window(
+    "jlc2ad-libpkg-ui-test",
+    url=str(_web_dir() / "index.html"),
+    js_api=api,
+    width=1280,
+    height=800,
+    hidden=True,
+    background_color="#0f1117",
+)
+api.attach_window(window)
+try:
+    webview.start(inspect_ui, window, gui="edgechromium")
+finally:
+    api.close()
+if not result["ok"]:
+    print(result["error"], file=sys.stderr)
+    raise SystemExit(1)
+"""
+        process = subprocess.run(
+            [sys.executable, "-c", script, str(sch), str(pcb), str(orphan_sch), str(expected_intlib)],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)

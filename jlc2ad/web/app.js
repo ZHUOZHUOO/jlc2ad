@@ -22,6 +22,12 @@
     selectedCid: null,
     searchSeq: 0,
     previewSeq: 0,
+    libpkgDetectSeq: 0,
+    libpkgDebounceTimer: null,
+    libpkg: {
+      packages: [],
+      selectedPath: null,
+    },
     preview: null,
     loading2dCid: null,
     loading3dCid: null,
@@ -114,6 +120,212 @@
     });
     $("target-library-fields").classList.toggle("hidden", mode !== "library");
     $("target-directory-fields").classList.toggle("hidden", mode !== "directory");
+    if (mode === "library") {
+      scheduleLibPkgDetect(true);
+    } else {
+      if (state.libpkgDebounceTimer) {
+        clearTimeout(state.libpkgDebounceTimer);
+        state.libpkgDebounceTimer = null;
+      }
+      state.libpkgDetectSeq += 1;
+      state.libpkg.packages = [];
+      renderLibPkgCard();
+    }
+  }
+
+  function baseName(filePath) {
+    const raw = String(filePath || "").replace(/[\\/]+$/, "");
+    if (!raw) return "";
+    const idx = Math.max(raw.lastIndexOf("/"), raw.lastIndexOf("\\"));
+    return idx >= 0 ? raw.slice(idx + 1) : raw;
+  }
+
+  function parentDirName(filePath) {
+    const raw = String(filePath || "").replace(/[\\/]+$/, "");
+    const idx = Math.max(raw.lastIndexOf("/"), raw.lastIndexOf("\\"));
+    if (idx <= 0) return "";
+    return baseName(raw.slice(0, idx));
+  }
+
+  function getSelectedLibPkg() {
+    const pkgs = state.libpkg.packages;
+    if (!pkgs.length) return null;
+    if (state.libpkg.selectedPath) {
+      const hit = pkgs.find((p) => p.libpkg_path === state.libpkg.selectedPath);
+      if (hit) return hit;
+    }
+    return pkgs[0];
+  }
+
+  function renderLibPkgCard() {
+    const card = $("libpkg-card");
+    if (!card) return;
+    const pkgs = state.libpkg.packages;
+    if (state.targetMode !== "library" || !pkgs.length) {
+      card.classList.add("hidden");
+      card.classList.remove("is-stale");
+      return;
+    }
+
+    const pkg = getSelectedLibPkg();
+    if (!pkg) {
+      card.classList.add("hidden");
+      return;
+    }
+    state.libpkg.selectedPath = pkg.libpkg_path;
+    card.classList.remove("hidden");
+
+    const nameEl = $("libpkg-name");
+    const selectEl = $("libpkg-select");
+    if (pkgs.length === 1) {
+      nameEl.classList.remove("hidden");
+      selectEl.classList.add("hidden");
+      nameEl.textContent = `${pkg.name}.LibPkg`;
+      nameEl.title = pkg.libpkg_path || "";
+    } else {
+      nameEl.classList.add("hidden");
+      selectEl.classList.remove("hidden");
+      const nameCounts = {};
+      for (const item of pkgs) {
+        const key = String(item.name || "").toLowerCase();
+        nameCounts[key] = (nameCounts[key] || 0) + 1;
+      }
+      selectEl.innerHTML = "";
+      for (const item of pkgs) {
+        const opt = document.createElement("option");
+        opt.value = item.libpkg_path;
+        const dup = nameCounts[String(item.name || "").toLowerCase()] > 1;
+        const parent = dup ? parentDirName(item.libpkg_path) : "";
+        opt.textContent = parent ? `${item.name}.LibPkg (${parent})` : `${item.name}.LibPkg`;
+        opt.title = item.libpkg_path;
+        selectEl.appendChild(opt);
+      }
+      selectEl.value = pkg.libpkg_path;
+      selectEl.disabled = state.busy;
+    }
+
+    const badge = $("libpkg-status-badge");
+    badge.classList.remove("ok", "stale", "unbuilt");
+    const isUnbuilt = !pkg.output_exists;
+    const isStale = Boolean(pkg.output_exists && pkg.is_stale);
+    const needsBuild = isUnbuilt || isStale;
+    if (isUnbuilt) {
+      badge.classList.add("unbuilt");
+      badge.dataset.state = "unbuilt";
+      badge.textContent = "未编译";
+    } else if (isStale) {
+      badge.classList.add("stale");
+      badge.dataset.state = "stale";
+      badge.textContent = "需重新编译";
+    } else {
+      badge.classList.add("ok");
+      badge.dataset.state = "fresh";
+      badge.textContent = "已是最新";
+    }
+    card.classList.toggle("is-stale", needsBuild);
+
+    const outEl = $("libpkg-output");
+    const outName = baseName(pkg.output_intlib_path) || `${pkg.name}.IntLib`;
+    outEl.textContent = `输出：${outName}`;
+    outEl.title = pkg.output_intlib_path || "";
+
+    const hintEl = $("libpkg-hint");
+    const missing = Array.isArray(pkg.missing_documents) ? pkg.missing_documents : [];
+    const relocated = Array.isArray(pkg.relocated_documents) ? pkg.relocated_documents : [];
+    if (!missing.length && !relocated.length) {
+      hintEl.classList.add("hidden");
+      hintEl.classList.remove("has-missing");
+      hintEl.textContent = "";
+      hintEl.title = "";
+    } else {
+      const summaryParts = [];
+      const tipLines = [];
+      if (missing.length) {
+        summaryParts.push(`缺失 ${missing.length} 个引用文档`);
+        for (const doc of missing) {
+          tipLines.push(`缺失: ${doc.raw_path || doc.resolved_path}`);
+        }
+      }
+      if (relocated.length) {
+        summaryParts.push(`${relocated.length} 个文档已按本地路径重定位`);
+        for (const doc of relocated) {
+          tipLines.push(`重定位: ${doc.raw_path} -> ${doc.resolved_path}`);
+        }
+      }
+      hintEl.classList.remove("hidden");
+      hintEl.classList.toggle("has-missing", missing.length > 0);
+      hintEl.textContent = `提示：${summaryParts.join("；")}`;
+      hintEl.title = tipLines.join("\n");
+    }
+
+    const compileBtn = $("run-compile-intlib-btn");
+    compileBtn.textContent = isUnbuilt ? "编译集成库 (.IntLib)" : "重新编译集成库 (.IntLib)";
+    compileBtn.classList.toggle("is-stale", needsBuild);
+    compileBtn.disabled = state.busy;
+  }
+
+  function scheduleLibPkgDetect(immediate = false) {
+    if (state.libpkgDebounceTimer) {
+      clearTimeout(state.libpkgDebounceTimer);
+      state.libpkgDebounceTimer = null;
+    }
+    if (immediate) {
+      runDetectLibPkg();
+    } else {
+      state.libpkgDebounceTimer = setTimeout(() => {
+        state.libpkgDebounceTimer = null;
+        runDetectLibPkg();
+      }, 250);
+    }
+  }
+
+  async function runDetectLibPkg() {
+    const seq = ++state.libpkgDetectSeq;
+    if (state.targetMode !== "library") {
+      state.libpkg.packages = [];
+      renderLibPkgCard();
+      return;
+    }
+    const schlib = ($("path-schlib").value || "").trim();
+    const pcblib = ($("path-pcblib").value || "").trim();
+    if (!schlib && !pcblib) {
+      state.libpkg.packages = [];
+      state.libpkg.selectedPath = null;
+      renderLibPkgCard();
+      return;
+    }
+    const bridge = api();
+    if (!bridge || !bridge.detect_libpkg) {
+      state.libpkg.packages = [];
+      state.libpkg.selectedPath = null;
+      renderLibPkgCard();
+      return;
+    }
+    try {
+      const resp = await bridge.detect_libpkg({
+        mode: state.targetMode,
+        schlib,
+        pcblib,
+      });
+      if (seq !== state.libpkgDetectSeq || state.targetMode !== "library") return;
+      if (!resp || !resp.ok || !Array.isArray(resp.packages)) {
+        state.libpkg.packages = [];
+        state.libpkg.selectedPath = null;
+        renderLibPkgCard();
+        return;
+      }
+      state.libpkg.packages = resp.packages;
+      const keep = resp.packages.some((p) => p.libpkg_path === state.libpkg.selectedPath);
+      state.libpkg.selectedPath = keep
+        ? state.libpkg.selectedPath
+        : (resp.packages[0] ? resp.packages[0].libpkg_path : null);
+      renderLibPkgCard();
+    } catch (_) {
+      if (seq !== state.libpkgDetectSeq) return;
+      state.libpkg.packages = [];
+      state.libpkg.selectedPath = null;
+      renderLibPkgCard();
+    }
   }
 
   function syncQueueBadges() {
@@ -1210,9 +1422,13 @@
     $("run-import-btn").disabled = flag;
     $("run-inspect-btn").disabled = flag;
     $("run-list-btn").disabled = flag;
+    const compileBtn = $("run-compile-intlib-btn");
+    if (compileBtn) compileBtn.disabled = flag;
+    const pkgSel = $("libpkg-select");
+    if (pkgSel) pkgSel.disabled = flag;
   }
 
-  async function pollJob(jobId, total, onEvent, onDone) {
+  async function pollJob(jobId, total, onEvent, onDone, onError = null) {
     const bridge = api();
     let cursor = 0;
     if (state.progressHideTimer) {
@@ -1244,8 +1460,12 @@
           state.progressHideTimer = null;
         }, 900);
         if (job.status === "error") {
-          appendLog(`操作异常：${job.error}`, "err");
-          setStatus(`操作失败：${job.error}`);
+          if (typeof onError === "function") {
+            onError(job.error);
+          } else {
+            appendLog(`操作异常：${job.error}`, "err");
+            setStatus(`操作失败：${job.error}`);
+          }
         } else {
           onDone(job.result);
         }
@@ -1323,6 +1543,68 @@
         const text = `完成：${summary.succeeded_count} 成功，${summary.skipped_count} 跳过，${summary.failed_count} 失败`;
         appendLog(text, summary.failed_count ? "warn" : "ok");
         setStatus(text);
+        if (state.targetMode === "library") {
+          scheduleLibPkgDetect(true);
+        }
+      }
+    );
+  }
+
+  async function runCompileIntlibJob() {
+    const bridge = api();
+    const pkg = getSelectedLibPkg();
+    if (!bridge || !bridge.start_compile_intlib || state.busy || !pkg) return;
+
+    setBusy(true);
+    openDrawer("logs");
+    setStatus(`正在编译集成库：${pkg.name}.LibPkg...`);
+
+    let resp;
+    try {
+      resp = await bridge.start_compile_intlib({
+        libpkg_path: pkg.libpkg_path,
+        backup: $("opt-backup").checked,
+        allow_duplicate_fields: $("opt-allow-dup-fields").checked,
+      });
+    } catch (err) {
+      setBusy(false);
+      const msg = (err && err.message) || String(err) || "未知错误";
+      appendLog(`无法启动集成库编译：${msg}`, "err");
+      setStatus("集成库编译启动失败");
+      return;
+    }
+    if (!resp || !resp.ok) {
+      setBusy(false);
+      appendLog(`无法启动集成库编译：${(resp && resp.error) || "未知错误"}`, "err");
+      setStatus("集成库编译启动失败");
+      return;
+    }
+
+    let sawErrEvent = false;
+    pollJob(
+      resp.data.job_id,
+      resp.data.total || 1,
+      (ev) => {
+        if (ev && ev.message) {
+          const level = ev.level || "info";
+          if (level === "err") sawErrEvent = true;
+          appendLog(ev.message, level);
+        }
+      },
+      (res) => {
+        const outName = res && res.intlib_path ? baseName(res.intlib_path) : `${pkg.name}.IntLib`;
+        const compCount = res ? res.component_count : 0;
+        const fpCount = res ? res.linked_footprint_count : 0;
+        const secs = res && typeof res.elapsed_seconds === "number" ? res.elapsed_seconds.toFixed(2) : "0.00";
+        setStatus(`集成库编译完成：${outName}（${compCount} 器件 / ${fpCount} 封装，${secs}s）`);
+        scheduleLibPkgDetect(true);
+      },
+      (errMsg) => {
+        if (!sawErrEvent) {
+          appendLog(`集成库编译失败：${errMsg}`, "err");
+        }
+        setStatus(`集成库编译失败：${errMsg}`);
+        scheduleLibPkgDetect(true);
       }
     );
   }
@@ -1646,6 +1928,15 @@
     document.querySelectorAll("[data-target-mode]").forEach((btn) => {
       btn.addEventListener("click", () => setTargetMode(btn.dataset.targetMode));
     });
+    for (const inputId of ["path-schlib", "path-pcblib"]) {
+      $(inputId).addEventListener("input", () => scheduleLibPkgDetect(false));
+      $(inputId).addEventListener("change", () => scheduleLibPkgDetect(true));
+    }
+    $("libpkg-select").addEventListener("change", () => {
+      state.libpkg.selectedPath = $("libpkg-select").value || null;
+      renderLibPkgCard();
+    });
+    $("run-compile-intlib-btn").addEventListener("click", runCompileIntlibJob);
     document.querySelectorAll("[data-pick]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const bridge = api();

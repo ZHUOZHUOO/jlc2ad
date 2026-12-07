@@ -1087,6 +1087,137 @@ html, body {
   border-color: var(--accent);
 }
 
+/* Parent Integrated Library (.LibPkg) Card */
+.libpkg-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.libpkg-card.is-stale {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+html[data-theme="light"] .libpkg-card.is-stale {
+  border-color: rgba(217, 119, 6, 0.42);
+}
+
+.libpkg-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.libpkg-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  letter-spacing: 0.2px;
+}
+
+.libpkg-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.libpkg-badge.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.libpkg-badge.stale {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.libpkg-badge.unbuilt {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+html[data-theme="light"] .libpkg-badge.stale {
+  color: #b45309;
+}
+
+.libpkg-pkg-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.libpkg-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.libpkg-select {
+  width: 100%;
+  padding: 4px 7px;
+  font-size: 12px;
+}
+
+.libpkg-output {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.libpkg-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.libpkg-hint.has-missing {
+  color: var(--warn);
+}
+
+html[data-theme="light"] .libpkg-hint.has-missing {
+  color: #b45309;
+}
+
+.libpkg-compile-btn {
+  padding: 6px 10px;
+  font-size: 12px;
+  margin-top: 2px;
+}
+
+.libpkg-compile-btn.is-stale {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-color: rgba(245, 158, 11, 0.5);
+  font-weight: 600;
+}
+
+.libpkg-compile-btn.is-stale:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: var(--warn);
+}
+
+html[data-theme="light"] .libpkg-compile-btn.is-stale {
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.48);
+}
+
+html[data-theme="light"] .libpkg-compile-btn.is-stale:hover:not(:disabled) {
+  background: rgba(217, 119, 6, 0.2);
+  border-color: #b45309;
+}
+
 .checks-stack {
   display: flex;
   flex-direction: column;
