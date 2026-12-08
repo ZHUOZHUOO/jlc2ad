@@ -49,7 +49,7 @@
 5. **一键编译上层集成库（`.LibPkg` → `.IntLib`）**：
    - 在 **「导入指定库」** 模式下，若所选 `.SchLib` / `.PcbLib` 位于某个 Altium 集成库工程（`.LibPkg`）之下，右侧会自动识别并显示 **「上层集成库 (.LibPkg)」** 卡片，实时展示编译状态（`未编译` / `需重新编译` / `已是最新`）与目标 `.IntLib` 文件名（若存在多个匹配的 `.LibPkg` 可下拉切换）。
    - 入库完成后状态会自动更新为 `需重新编译`。点击 **「重新编译集成库 (.IntLib)」** 即可原生编译并回读校验，遵循「生成 `.bak` 备份」与「兼容重复字段」选项。
-   - 卡片默认勾选 **「被 AD 占用时自动委托 AD25/26 热重编并刷新」**。当 `.LibPkg` 的默认 `.IntLib` 被运行中的 Altium Designer 占用时，工作台可委托 AD 原地重编并刷新 Components 面板（自动关闭并重新加载已打开且未修改的 `.SchLib` / `.PcbLib`，若检测到存在未保存修改则自动中止以保护编辑内容，且不影响其他打开工程），无需重启。
+   - 卡片默认勾选 **「被 AD 占用时自动委托 AD25/26 热重编并刷新」**。当 `.LibPkg` 的默认 `.IntLib` 已添加到 Altium 的「已安装库（Installed Libraries）」并被运行中的 AD25/26 占用时，工作台会直接通过 `IProject.DM_Compile` 委托 AD 原地重编并在线刷新 Components 面板（自动关闭并重新加载已打开且未修改的 `.SchLib` / `.PcbLib`，并完整保留/还原当前正在编辑的其他工程与激活文档标签页，无需重启 AD）；若检测到源库存在未保存修改、文件为只读属性、UAC 权限不匹配，或 `.IntLib` 处于非已安装库/工程库/关闭工程后的残留僵尸句柄状态，会立即安全中止并给出清晰中文指引，绝不触发 AD 阻塞弹窗。
 
 ### 第三步：在 Altium Designer 中使用
 - 若是新建的库文件，在 Altium Designer 中直接打开或添加到工程（`Project -> Add Existing to Project`）即可放置器件。
@@ -92,7 +92,7 @@ jlc2ad import C14663 --step-dir .\models --require-3d
 jlc2ad list --schlib .\Parts.SchLib --pcblib .\Parts.PcbLib --json
 ```
 
-`compile` 和 `import --compile-intlib` 默认启用 `--altium-reload`。当运行中的 AD25/26 占用默认 `.IntLib` 且 `.LibPkg` 源库路径有效时，工具可委托 AD 原地热重编并刷新已安装库（自动重载未修改的已打开 `.SchLib` / `.PcbLib`，若存在未保存修改则安全中止保护编辑）。使用 `--no-altium-reload` 可关闭委托。成功使用热重编时，文本输出会显示 `[Altium live reload]`，JSON 会报告 `compile_backend` 和 `reloaded_in_altium`。
+`compile` 和 `import --compile-intlib` 默认启用 `--altium-reload`。当运行中的 AD25/26 在「已安装库（Installed Libraries）」中占用默认 `.IntLib` 且 `.LibPkg` 源库路径有效时，工具会自动委托 AD 原地热重编并刷新已安装库（不干扰其他打开工程与未保存文档，自动重载未修改的已打开 `.SchLib` / `.PcbLib`；若源库存在未保存修改、文件只读、权限不匹配或非已安装库僵尸句柄则会快速安全中止）。使用 `--no-altium-reload` 可关闭委托。成功使用热重编时，文本输出会显示 `[Altium live reload]`，JSON 会报告 `compile_backend` 和 `reloaded_in_altium`。
 
 <details>
 <summary>查看详细参数说明与核心转换规则</summary>
